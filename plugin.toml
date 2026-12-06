@@ -1,0 +1,6 @@
+# inventoryrollback — Inventory backup and restore plugin. Listed so the server advertises the commands in the
+# `commands` packet. Every sub-command checks its own `inventoryrollbackplus.*` node (see src/lib.rs),
+# so the commands themselves carry no permission. Backups live in
+# plugins/inventoryrollback/backups/<uuid>/<type>.jsonl, the restore audit in
+# plugins/inventoryrollback/restores.log, the settings in config.yml / messages.yml (both optional).
+commands = ["inventoryrollbackplus", "inventoryrollback", "ir", "irp"]
