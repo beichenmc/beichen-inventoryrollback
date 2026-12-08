@@ -12,10 +12,10 @@ crate-type = ["cdylib"]
 [dependencies]
 # Component bindings shared with every guest (`export!`), plus `deps::serde_yaml` for config.yml and
 # `deps::mc_data::DATA_VERSION`, the tag every backup carries.
-beichen-plugin-bindings = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.2.0-mc26.3" }
+beichen-plugin-bindings = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.3.0-mc26.4" }
 # `&`-code messages -> JSON text components.
-beichen-plugin-fmt = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.2.0-mc26.3" }
-mc-data = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.2.0-mc26.3" }
+beichen-plugin-fmt = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.3.0-mc26.4" }
+mc-data = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.3.0-mc26.4" }
 serde_yaml = "0.9"
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }

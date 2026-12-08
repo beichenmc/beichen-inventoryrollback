@@ -16,16 +16,16 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "beichen-plugin-bindings"
-version = "0.2.0"
-source = "git+https://github.com/beichenmc/beichenmc.git?tag=v0.2.0-mc26.3#86c6cddaceeb80211ba259595b9f1c61d39868d9"
+version = "0.3.0"
+source = "git+https://github.com/beichenmc/beichenmc.git?tag=v0.3.0-mc26.4#0dbf2c98a9cfb5d5cc80f6a7228c4f53569a90d5"
 dependencies = [
  "wit-bindgen",
 ]
 
 [[package]]
 name = "beichen-plugin-fmt"
-version = "0.2.0"
-source = "git+https://github.com/beichenmc/beichenmc.git?tag=v0.2.0-mc26.3#86c6cddaceeb80211ba259595b9f1c61d39868d9"
+version = "0.3.0"
+source = "git+https://github.com/beichenmc/beichenmc.git?tag=v0.3.0-mc26.4#0dbf2c98a9cfb5d5cc80f6a7228c4f53569a90d5"
 
 [[package]]
 name = "bitflags"
@@ -244,8 +244,8 @@ dependencies = [
 
 [[package]]
 name = "mc-data"
-version = "0.2.0"
-source = "git+https://github.com/beichenmc/beichenmc.git?tag=v0.2.0-mc26.3#86c6cddaceeb80211ba259595b9f1c61d39868d9"
+version = "0.3.0"
+source = "git+https://github.com/beichenmc/beichenmc.git?tag=v0.3.0-mc26.4#0dbf2c98a9cfb5d5cc80f6a7228c4f53569a90d5"
 dependencies = [
  "mc-nbt",
  "rustc-hash",
@@ -255,8 +255,8 @@ dependencies = [
 
 [[package]]
 name = "mc-nbt"
-version = "0.2.0"
-source = "git+https://github.com/beichenmc/beichenmc.git?tag=v0.2.0-mc26.3#86c6cddaceeb80211ba259595b9f1c61d39868d9"
+version = "0.3.0"
+source = "git+https://github.com/beichenmc/beichenmc.git?tag=v0.3.0-mc26.4#0dbf2c98a9cfb5d5cc80f6a7228c4f53569a90d5"
 dependencies = [
  "flate2",
  "indexmap",
