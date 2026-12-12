@@ -216,6 +216,8 @@ impl Guest for InventoryRollback {
         events::register(EventKind::InventoryChanged, Priority::Monitor, false);
         events::register(EventKind::EnderChestChanged, Priority::Monitor, false);
         events::register(EventKind::GuiClick, Priority::Normal, false);
+        events::register(EventKind::MenuClose, Priority::Normal, false);
+        menu::set_listening(false);
         for p in player::online_players() {
             capture::track(&p.player, &p.name);
         }
@@ -257,6 +259,10 @@ impl Guest for InventoryRollback {
             Event::GuiClick(mut e) => {
                 menu::on_click(&mut e);
                 Event::GuiClick(e)
+            }
+            Event::MenuClose(e) => {
+                menu::on_close(&e);
+                Event::MenuClose(e)
             }
             other => other,
         }

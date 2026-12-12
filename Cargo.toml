@@ -1,7 +1,7 @@
 [package]
 name = "inventoryrollback"
 description = "Independent Rust/WASM inventory backup plugin for BeichenMC — snapshots on death/join/quit/world-change/force and /ir restore GUI."
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 publish = false

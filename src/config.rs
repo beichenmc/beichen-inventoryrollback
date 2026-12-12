@@ -153,7 +153,7 @@ impl Config {
 
     /// The oldest timestamp a save of `now` keeps, or `None` without an age limit.
     pub fn min_ts(&self, now: i64) -> Option<i64> {
-        (self.max_age_days > 0).then(|| now - i64::from(self.max_age_days) * 86_400_000)
+        (self.max_age_days > 0).then(|| now.saturating_sub(i64::from(self.max_age_days).saturating_mul(86_400_000)))
     }
 }
 
@@ -298,6 +298,8 @@ mod tests {
         assert_eq!(c.min_ts(1_000_000_000), None);
         c.max_age_days = 1;
         assert_eq!(c.min_ts(1_000_000_000), Some(1_000_000_000 - 86_400_000));
+        c.max_age_days = u32::MAX;
+        assert!(c.min_ts(1_000_000_000).is_some());
     }
 
     #[test]
