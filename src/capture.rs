@@ -31,6 +31,9 @@ fn all_empty(slots: &[Vec<u8>]) -> bool {
 
 /// Start (or restart) tracking `uuid` from its live inventory.
 pub fn track(uuid: &str, name: &str) {
+    // Remember the account for offline completion/resolution after they leave
+    // and across restarts (a rename rewrites the stored name for this uuid).
+    store::note_player(uuid, name);
     let wire = inventory::get_contents(uuid);
     let ender = inventory::ender_chest(uuid);
     SEEN.lock().insert(uuid.to_string(), Seen { name: name.to_string(), wire, ender });

@@ -1,6 +1,21 @@
-# inventoryrollback — Inventory backup and restore plugin. Listed so the server advertises the commands in the
-# `commands` packet. Every sub-command checks its own `inventoryrollbackplus.*` node (see src/lib.rs),
-# so the commands themselves carry no permission. Backups live in
+# inventoryrollback — Inventory backup and restore plugin. Advertise the
+# aliases to operators or anyone with a usable action. Subcommands and GUI
+# clicks still resolve the individual node, including explicit denies. Backups live in
 # plugins/inventoryrollback/backups/<uuid>/<type>.jsonl, the restore audit in
 # plugins/inventoryrollback/restores.log, the settings in config.yml / messages.yml (both optional).
 commands = ["inventoryrollbackplus", "inventoryrollback", "ir", "irp"]
+
+[permissions]
+"inventoryrollbackplus.viewbackups" = "op"
+"inventoryrollbackplus.restore" = "op"
+"inventoryrollbackplus.restore.teleport" = "op"
+"inventoryrollbackplus.forcebackup" = "op"
+"inventoryrollbackplus.enable" = "op"
+"inventoryrollbackplus.disable" = "op"
+"inventoryrollbackplus.reload" = "op"
+
+[command-permissions]
+"inventoryrollbackplus" = ["inventoryrollbackplus.viewbackups", "inventoryrollbackplus.forcebackup", "inventoryrollbackplus.enable", "inventoryrollbackplus.disable", "inventoryrollbackplus.reload"]
+"inventoryrollback" = ["inventoryrollbackplus.viewbackups", "inventoryrollbackplus.forcebackup", "inventoryrollbackplus.enable", "inventoryrollbackplus.disable", "inventoryrollbackplus.reload"]
+"ir" = ["inventoryrollbackplus.viewbackups", "inventoryrollbackplus.forcebackup", "inventoryrollbackplus.enable", "inventoryrollbackplus.disable", "inventoryrollbackplus.reload"]
+"irp" = ["inventoryrollbackplus.viewbackups", "inventoryrollbackplus.forcebackup", "inventoryrollbackplus.enable", "inventoryrollbackplus.disable", "inventoryrollbackplus.reload"]

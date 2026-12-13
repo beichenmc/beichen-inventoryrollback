@@ -2,7 +2,7 @@
 
 Independent Rust/WASM inventory backup plugin for BeichenMC with `/ir`-compatible commands, config, and permissions (snapshots on death, join, quit, world change, and on demand).
 
-Target runtime: **BeichenMC `v0.3.0-mc26.4`** (`beichenmc:plugin` WIT / `wasm32-wasip2`).
+Target runtime: **BeichenMC `v0.4.1` (MC 26.4)** (`beichenmc:plugin@0.14.0` WIT / `wasm32-wasip2`).
 
 ## Build
 

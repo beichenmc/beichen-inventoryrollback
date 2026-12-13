@@ -3,12 +3,15 @@
 //! `gui.open` chests: every click is cancelled and handled here, so nothing can be moved into or
 //! out of them by the click engine.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-use beichen_plugin_bindings::bindings::beichenmc::plugin::events::{GuiClickEvent, GuiClickResult, GuiKind};
+use beichen_plugin_bindings::bindings::beichenmc::plugin::events::{
+    GuiClickEvent, GuiClickResult, GuiKind, MenuCloseEvent,
+};
 use beichen_plugin_bindings::bindings::beichenmc::plugin::types::GuiItem;
 use beichen_plugin_bindings::bindings::beichenmc::plugin::{gui, inventory, player};
+use beichen_plugin_bindings::bindings::gui_context;
 use mc_data::DATA_VERSION;
 use beichen_plugin_fmt::legacy_to_json;
 use parking_lot::Mutex;
@@ -21,7 +24,7 @@ use crate::{chat, nodes, settings, store};
 const QUICK_MOVE: i32 = 1;
 const PAGE: usize = 45;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Screen {
     Players { page: usize },
     Player { target: Target },
@@ -30,11 +33,65 @@ enum Screen {
     Ender { target: Target, kind: Kind, id: i64 },
 }
 
-/// The screen each viewer has open. Replaced on every open; dropped on quit.
-static SCREENS: LazyLock<Mutex<HashMap<String, Screen>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+#[derive(Clone, Debug)]
+struct OpenScreen {
+    instance: u64,
+    screen: Screen,
+}
+
+/// The screen each viewer has open, paired with its host GUI instance id.
+/// Replaced on every open; dropped on `MenuClose` (when the closed instance
+/// matches) and on quit.
+static SCREENS: LazyLock<Mutex<HashMap<String, OpenScreen>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub fn forget(viewer: &str) {
     SCREENS.lock().remove(viewer);
+}
+
+/// Remove `viewer`'s recorded screen when `closed_instance` matches the open
+/// instance. A deferred `MenuClose` from an earlier transition screen carries
+/// the old instance id and therefore never clears the newly opened screen; a
+/// foreign plugin's menu yields `None` and is also ignored.
+fn close_screen(
+    screens: &mut HashMap<String, OpenScreen>,
+    viewer: &str,
+    closed_instance: Option<u64>,
+) -> bool {
+    let Some(closed) = closed_instance else {
+        return false;
+    };
+    if screens.get(viewer).is_some_and(|open| open.instance == closed) {
+        screens.remove(viewer);
+        true
+    } else {
+        false
+    }
+}
+
+/// Look up `viewer`'s screen for a `GuiClick` only when BOTH the event's GUI
+/// instance and the viewer's current GUI instance match the instance this
+/// plugin opened. Clicks in another plugin's `GuiKind::Simple` chest menu
+/// return `None` so they are never cancelled or hijacked.
+fn screen_for_click(
+    screens: &HashMap<String, OpenScreen>,
+    viewer: &str,
+    event_instance: Option<u64>,
+    current_instance: Option<u64>,
+) -> Option<Screen> {
+    let inst = event_instance?;
+    let open = screens.get(viewer)?;
+    if open.instance == inst && current_instance == Some(inst) {
+        Some(open.screen.clone())
+    } else {
+        None
+    }
+}
+
+pub fn on_close(e: &MenuCloseEvent) {
+    if !matches!(e.kind, GuiKind::Simple) {
+        return;
+    }
+    close_screen(&mut SCREENS.lock(), &e.player, gui_context::event_instance());
 }
 
 /// JSON text for a menu label: `&` codes, not italic (item names are italic by default).
@@ -63,9 +120,12 @@ fn title(s: &str) -> String {
 }
 
 fn show(viewer: &str, screen: Screen, title_text: &str, rows: i32, items: Vec<GuiItem>) {
-    // The screen is recorded before the open: a click can only follow the open.
-    SCREENS.lock().insert(viewer.to_string(), screen);
     gui::open(viewer, &title(title_text), rows, &items);
+    if let Some(instance) = gui_context::current_instance(viewer) {
+        SCREENS.lock().insert(viewer.to_string(), OpenScreen { instance, screen });
+    } else {
+        SCREENS.lock().remove(viewer);
+    }
 }
 
 fn nav(items: &mut Vec<GuiItem>, page: usize, total: usize, back: bool) {
@@ -80,10 +140,25 @@ fn nav(items: &mut Vec<GuiItem>, page: usize, total: usize, back: bool) {
     }
 }
 
-pub fn open_players(viewer: &str, page: usize) {
-    let mut online: Vec<(String, String)> =
+/// The restore menu's player rows: everyone online plus remembered offline
+/// accounts (de-duplicated by uuid, the online entry wins), sorted by name.
+/// Both the render and the click handler read this one list, so a click always
+/// opens the player its row showed.
+fn player_rows() -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> =
         player::online_players().into_iter().map(|p| (p.player, p.name)).collect();
-    online.sort_by_key(|(_, name)| name.to_lowercase());
+    let online: HashSet<String> = rows.iter().map(|(uuid, _)| uuid.clone()).collect();
+    for (uuid, name) in store::known_players() {
+        if !online.contains(&uuid) {
+            rows.push((uuid, name));
+        }
+    }
+    rows.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+    rows
+}
+
+pub fn open_players(viewer: &str, page: usize) {
+    let online = player_rows();
     let pages = online.len().div_ceil(PAGE).max(1);
     let page = page.min(pages - 1);
     let mut items: Vec<GuiItem> = online
@@ -231,7 +306,11 @@ pub fn on_click(e: &mut GuiClickEvent) {
         return;
     }
     let viewer = e.player.clone();
-    let Some(screen) = SCREENS.lock().get(&viewer).cloned() else { return };
+    let event_inst = gui_context::event_instance();
+    let current_inst = gui_context::current_instance(&viewer);
+    let Some(screen) = screen_for_click(&SCREENS.lock(), &viewer, event_inst, current_inst) else {
+        return;
+    };
     e.result = GuiClickResult::Cancel;
     let Ok(slot) = usize::try_from(e.slot) else { return };
     let shift = e.input == QUICK_MOVE;
@@ -245,9 +324,7 @@ pub fn on_click(e: &mut GuiClickEvent) {
             45 if page > 0 => open_players(&viewer, page - 1),
             53 => open_players(&viewer, page + 1),
             s if s < PAGE => {
-                let mut online: Vec<(String, String)> =
-                    player::online_players().into_iter().map(|p| (p.player, p.name)).collect();
-                online.sort_by_key(|(_, name)| name.to_lowercase());
+                let online = player_rows();
                 if let Some((uuid, name)) = online.into_iter().nth(page * PAGE + s) {
                     open_player(&viewer, Target { uuid, name });
                 }
@@ -340,8 +417,10 @@ fn player_name(uuid: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::view_of_gui;
-    use std::collections::HashSet;
+    use super::{OpenScreen, Screen, close_screen, screen_for_click, view_of_gui};
+    use crate::actions::Target;
+    use crate::model::Kind;
+    use std::collections::{HashMap, HashSet};
 
     #[test]
     fn backup_view_shows_every_stored_slot_once() {
@@ -354,5 +433,49 @@ mod tests {
         assert_eq!(view_of_gui(39), Some(36), "boots");
         assert_eq!(view_of_gui(40), Some(40), "offhand");
         assert_eq!(view_of_gui(45), None, "button row");
+    }
+
+    #[test]
+    fn menu_close_clears_matching_screen_and_ignores_stale_or_foreign_closes() {
+        let mut screens = HashMap::new();
+        let target = Target { uuid: "00000000-0000-0000-0000-00000000000a".into(), name: "Ana".into() };
+        screens.insert(
+            "viewer".to_string(),
+            OpenScreen {
+                instance: 42,
+                screen: Screen::Backup { target, kind: Kind::Death, id: 7 },
+            },
+        );
+        // Deferred close from an earlier transition menu (instance 41) must not clear instance 42.
+        assert!(!close_screen(&mut screens, "viewer", Some(41)));
+        assert!(screens.contains_key("viewer"));
+        // Close of a foreign plugin's menu (event_instance = None) must not clear instance 42.
+        assert!(!close_screen(&mut screens, "viewer", None));
+        assert!(screens.contains_key("viewer"));
+        // Matching MenuClose (Esc or replaced by another menu) clears the viewer's screen.
+        assert!(close_screen(&mut screens, "viewer", Some(42)));
+        assert!(!screens.contains_key("viewer"));
+    }
+
+    #[test]
+    fn foreign_or_stale_gui_clicks_never_resolve_to_backup_screen() {
+        let mut screens = HashMap::new();
+        let target = Target { uuid: "00000000-0000-0000-0000-00000000000a".into(), name: "Ana".into() };
+        let backup_screen = Screen::Backup { target, kind: Kind::Death, id: 7 };
+        screens.insert(
+            "viewer".to_string(),
+            OpenScreen { instance: 42, screen: backup_screen.clone() },
+        );
+        // Click in another plugin's chest GUI: event_instance is None -> ignored.
+        assert_eq!(screen_for_click(&screens, "viewer", None, None), None);
+        // Click in another plugin's GUI even if a stale current_instance were present -> ignored.
+        assert_eq!(screen_for_click(&screens, "viewer", None, Some(42)), None);
+        // Click carrying a different instance id -> ignored.
+        assert_eq!(screen_for_click(&screens, "viewer", Some(99), Some(99)), None);
+        // Stale click whose menu is no longer the viewer's live instance -> ignored.
+        assert_eq!(screen_for_click(&screens, "viewer", Some(42), None), None);
+        assert_eq!(screen_for_click(&screens, "viewer", Some(42), Some(99)), None);
+        // Matching live click in our own GUI -> routed.
+        assert_eq!(screen_for_click(&screens, "viewer", Some(42), Some(42)), Some(backup_screen));
     }
 }
