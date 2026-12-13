@@ -116,25 +116,52 @@ fn normalize_uuid(arg: &str) -> Option<String> {
     Some(format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]))
 }
 
-/// A player by online name/uuid, else a remembered offline account (seen while
-/// this guest was loaded; the registry survives restarts and tracks renames),
-/// else one who has played here before per the host, else a bare uuid — named
-/// from the registry when known, so menus and the audit never attribute a
-/// backup to a fabricated offline identity.
+/// Pick the target identity from the available lookup hits, in authority order.
+///
+/// - An exact uuid (`exact_uuid`, already normalized) is an identity, never a
+///   username: only an online hit *for that same uuid* may name it, otherwise
+///   the registry name for that uuid (or the uuid itself) does. Name-based hits
+///   are ignored outright, so a uuid string is never fed to a name lookup that
+///   would derive some other account's offline uuid from it.
+/// - A name resolves to the online player of that name, else the host's
+///   offline identity (`player::offline_player`: usercache + playerdata) —
+///   which wins over the guest registry when they disagree (e.g. a recycled
+///   username the registry still maps to its previous account) — else the
+///   remembered registry account seen while this guest was loaded.
+fn pick_target(
+    exact_uuid: Option<String>,
+    online: Option<(String, String)>,
+    host_offline: Option<(String, String)>,
+    registry_by_name: Option<(String, String)>,
+    registry_name_for_uuid: Option<String>,
+) -> Option<Target> {
+    if let Some(uuid) = exact_uuid {
+        if let Some((online_uuid, name)) = online.filter(|(u, _)| u.eq_ignore_ascii_case(&uuid)) {
+            return Some(Target { uuid: online_uuid, name });
+        }
+        let name = registry_name_for_uuid.filter(|n| !n.is_empty()).unwrap_or_else(|| uuid.clone());
+        return Some(Target { uuid, name });
+    }
+    let (uuid, name) = online.or(host_offline).or(registry_by_name)?;
+    Some(Target { uuid, name })
+}
+
+/// A player by online name/uuid, else the host's authoritative offline
+/// identity for that name (noting it in the registry, which evicts any stale
+/// recycled-name entry), else a remembered offline account, else — for an
+/// exact uuid — that uuid named from the registry when known, so menus and
+/// the audit never attribute a backup to a fabricated offline identity.
 fn resolve(arg: &str) -> Option<Target> {
-    if let Some(info) = server::get_player_info(arg) {
-        return Some(Target { uuid: info.uuid, name: info.name });
+    let online = server::get_player_info(arg).map(|i| (i.uuid, i.name));
+    if let Some(uuid) = normalize_uuid(arg) {
+        return pick_target(Some(uuid.clone()), online, None, None, store::known_name(&uuid));
     }
-    if let Some((uuid, name)) = store::known_by_name(arg) {
-        return Some(Target { uuid, name });
+    let host_offline = player::offline_player(arg);
+    if let Some((uuid, name)) = &host_offline {
+        store::note_player(uuid, name);
     }
-    if let Some((uuid, name)) = player::offline_player(arg) {
-        store::note_player(&uuid, &name);
-        return Some(Target { uuid, name });
-    }
-    let uuid = normalize_uuid(arg)?;
-    let name = store::known_name(&uuid).unwrap_or_else(|| uuid.clone());
-    Some(Target { name, uuid })
+    let registry = store::known_by_name(arg);
+    pick_target(None, online, host_offline, registry, None)
 }
 
 fn force_one(actor: &Actor, target: &Target) {
@@ -288,8 +315,9 @@ fn tab_complete(sender: &CommandSender, args: &[String]) -> Vec<String> {
             let online: Vec<String> = player::online_players().into_iter().map(|p| p.name).collect();
             let offline: Vec<String> = store::known_names_matching(name);
             // A full name the registry has not seen yet (post-restart, uncached
-            // here) but the host can resolve still completes to itself.
-            let resolved = (!name.is_empty())
+            // here) but the host can resolve still completes to itself. An exact
+            // uuid is never treated as a username for that lookup.
+            let resolved = (!name.is_empty() && normalize_uuid(name).is_none())
                 .then(|| player::offline_player(name))
                 .flatten()
                 .map(|(_, n)| n);
@@ -401,6 +429,73 @@ mod tests {
         assert_eq!(normalize_uuid("zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz"), None);
         assert_eq!(normalize_uuid("Ana"), None);
         assert_eq!(normalize_uuid(""), None);
+    }
+
+    #[test]
+    fn name_resolution_prefers_host_offline_over_stale_recycled_registry_entry() {
+        let a = "00000000-0000-0000-0000-00000000000a";
+        let b = "00000000-0000-0000-0000-00000000000b";
+        // Username "Ana" was recycled: the registry still maps it to account A,
+        // but the host (usercache + playerdata) says account B owns it now.
+        // The authoritative host identity must win the disagreement.
+        assert_eq!(
+            pick_target(None, None, Some((b.into(), "Ana".into())), Some((a.into(), "Ana".into())), None),
+            Some(Target { uuid: b.into(), name: "Ana".into() })
+        );
+        // Host has no identity for the name (no playerdata here): the remembered
+        // registry account still resolves, as before.
+        assert_eq!(
+            pick_target(None, None, None, Some((a.into(), "Ana".into())), None),
+            Some(Target { uuid: a.into(), name: "Ana".into() })
+        );
+        // A live online player of that name beats both offline sources.
+        assert_eq!(
+            pick_target(
+                None,
+                Some((b.into(), "AnaLive".into())),
+                Some((a.into(), "Ana".into())),
+                Some((a.into(), "Ana".into())),
+                None
+            ),
+            Some(Target { uuid: b.into(), name: "AnaLive".into() })
+        );
+        assert_eq!(pick_target(None, None, None, None, None), None, "unknown name resolves to nobody");
+    }
+
+    #[test]
+    fn exact_uuid_never_falls_through_to_name_lookups() {
+        let a = "00000000-0000-0000-0000-00000000000a";
+        let b = "00000000-0000-0000-0000-00000000000b";
+        // Junk name-based hits (e.g. a uuid string fed to offline_player, which
+        // derives an offline uuid from it as if it were a username) must be
+        // ignored once the argument is an exact uuid.
+        let junk = Some(("ffffffff-ffff-ffff-ffff-ffffffffffff".into(), "Somebody".into()));
+        assert_eq!(
+            pick_target(Some(a.into()), None, junk.clone(), junk.clone(), Some("Ana".into())),
+            Some(Target { uuid: a.into(), name: "Ana".into() }),
+            "registry name for that exact uuid"
+        );
+        assert_eq!(
+            pick_target(Some(a.into()), None, junk, None, None),
+            Some(Target { uuid: a.into(), name: a.into() }),
+            "unknown uuid is named by itself, never by a recycled/derived name lookup"
+        );
+        // An online hit for that same uuid supplies the authoritative name...
+        assert_eq!(
+            pick_target(Some(a.into()), Some((a.into(), "Ana".into())), None, None, Some("OldName".into())),
+            Some(Target { uuid: a.into(), name: "Ana".into() })
+        );
+        // ...but an online hit for a different uuid cannot hijack the exact one.
+        assert_eq!(
+            pick_target(Some(a.into()), Some((b.into(), "Bob".into())), None, None, Some("Ana".into())),
+            Some(Target { uuid: a.into(), name: "Ana".into() })
+        );
+        // Caller-side: unhyphenated spelling normalizes to the same identity.
+        let exact = normalize_uuid("0000000000000000000000000000000A").expect("32-hex uuid");
+        assert_eq!(
+            pick_target(Some(exact.clone()), None, None, None, Some("Ana".into())),
+            Some(Target { uuid: a.into(), name: "Ana".into() })
+        );
     }
 
     #[test]

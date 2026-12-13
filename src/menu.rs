@@ -26,9 +26,15 @@ const PAGE: usize = 45;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Screen {
-    Players { page: usize },
+    /// `shown` is the exact `(uuid, name)` rows rendered on this page, in slot order.
+    /// Clicks bind to these identities, never to a freshly re-sorted list, so a player
+    /// joining/leaving or renaming between render and click cannot shift a selection.
+    Players { page: usize, shown: Vec<(String, String)> },
     Player { target: Target },
-    List { target: Target, kind: Kind, page: usize },
+    /// `shown` is the exact backup ids rendered on this page, in slot order (newest
+    /// first). A backup taken between render and click heads a fresh list but must not
+    /// shift which backup a slot opens.
+    List { target: Target, kind: Kind, page: usize, shown: Vec<i64> },
     Backup { target: Target, kind: Kind, id: i64 },
     Ender { target: Target, kind: Kind, id: i64 },
 }
@@ -142,8 +148,9 @@ fn nav(items: &mut Vec<GuiItem>, page: usize, total: usize, back: bool) {
 
 /// The restore menu's player rows: everyone online plus remembered offline
 /// accounts (de-duplicated by uuid, the online entry wins), sorted by name.
-/// Both the render and the click handler read this one list, so a click always
-/// opens the player its row showed.
+/// A render snapshots the page's rows into the recorded `Screen`; clicks read
+/// only that snapshot (binding by uuid), never a fresh re-sort, so rows added,
+/// removed or renamed between render and click cannot shift a selection.
 fn player_rows() -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> =
         player::online_players().into_iter().map(|p| (p.player, p.name)).collect();
@@ -157,14 +164,36 @@ fn player_rows() -> Vec<(String, String)> {
     rows
 }
 
+/// The player a rendered slot showed: the exact identity bound at render time.
+fn shown_player(shown: &[(String, String)], slot: usize) -> Option<Target> {
+    shown.get(slot).map(|(uuid, name)| Target { uuid: uuid.clone(), name: name.clone() })
+}
+
+/// Freshest display name for a bound uuid: the live online name for that uuid,
+/// else the registry name for that uuid, else the name shown at render. Identity
+/// is the uuid either way, so a recycled username now owned by another uuid can
+/// never relabel this selection.
+fn current_display_name(shown_name: &str, online: Option<String>, registry: Option<String>) -> String {
+    online
+        .filter(|n| !n.is_empty())
+        .or_else(|| registry.filter(|n| !n.is_empty()))
+        .unwrap_or_else(|| shown_name.to_string())
+}
+
+/// The backup id a rendered slot showed, kept only when that exact backup still
+/// exists. A removed (expired/capped/deleted) bound backup selects nothing
+/// rather than the neighbour that slid into its slot.
+fn shown_backup(shown: &[i64], slot: usize, exists: impl Fn(i64) -> bool) -> Option<i64> {
+    shown.get(slot).copied().filter(|&id| exists(id))
+}
+
 pub fn open_players(viewer: &str, page: usize) {
     let online = player_rows();
     let pages = online.len().div_ceil(PAGE).max(1);
     let page = page.min(pages - 1);
-    let mut items: Vec<GuiItem> = online
+    let shown: Vec<(String, String)> = online.iter().skip(page * PAGE).take(PAGE).cloned().collect();
+    let mut items: Vec<GuiItem> = shown
         .iter()
-        .skip(page * PAGE)
-        .take(PAGE)
         .enumerate()
         .map(|(i, (_, name))| {
             let head = icon("minecraft:player_head", &format!("&b{name}"), &["&7Click to see the backups".into()]);
@@ -172,7 +201,7 @@ pub fn open_players(viewer: &str, page: usize) {
         })
         .collect();
     nav(&mut items, page, online.len(), false);
-    show(viewer, Screen::Players { page }, "Inventory Rollback", 6, items);
+    show(viewer, Screen::Players { page, shown }, "Inventory Rollback", 6, items);
 }
 
 pub fn open_player(viewer: &str, target: Target) {
@@ -213,6 +242,7 @@ pub fn open_list(viewer: &str, target: Target, kind: Kind, page: usize) {
     list.reverse();
     let pages = list.len().div_ceil(PAGE).max(1);
     let page = page.min(pages - 1);
+    let shown: Vec<i64> = list.iter().skip(page * PAGE).take(PAGE).map(|b| b.id).collect();
     let offset = settings::config().utc_offset_min;
     let mut items: Vec<GuiItem> = list
         .iter()
@@ -223,7 +253,7 @@ pub fn open_list(viewer: &str, target: Target, kind: Kind, page: usize) {
         .collect();
     nav(&mut items, page, list.len(), true);
     let t = format!("{} - {}", target.name, kind.label());
-    show(viewer, Screen::List { target, kind, page }, &t, 6, items);
+    show(viewer, Screen::List { target, kind, page, shown }, &t, 6, items);
 }
 
 /// Backup view slot -> stored inventory slot: the main rows on top, the hotbar under them, then
@@ -320,13 +350,18 @@ pub fn on_click(e: &mut GuiClickEvent) {
     }
     let actor = Actor { uuid: Some(viewer.clone()), name: player_name(&viewer) };
     match screen {
-        Screen::Players { page } => match slot {
+        Screen::Players { page, shown } => match slot {
             45 if page > 0 => open_players(&viewer, page - 1),
             53 => open_players(&viewer, page + 1),
             s if s < PAGE => {
-                let online = player_rows();
-                if let Some((uuid, name)) = online.into_iter().nth(page * PAGE + s) {
-                    open_player(&viewer, Target { uuid, name });
+                // Bind to the uuid rendered in this slot, never a fresh re-sort:
+                // players inserted/removed/renamed since the render cannot shift it.
+                // Only the display name is refreshed, by that same uuid.
+                if let Some(bound) = shown_player(&shown, s) {
+                    let online_name =
+                        player::online_players().into_iter().find(|p| p.player == bound.uuid).map(|p| p.name);
+                    let name = current_display_name(&bound.name, online_name, store::known_name(&bound.uuid));
+                    open_player(&viewer, Target { uuid: bound.uuid, name });
                 }
             }
             _ => {}
@@ -336,15 +371,20 @@ pub fn on_click(e: &mut GuiClickEvent) {
             11..=15 => open_list(&viewer, target, Kind::ALL[slot - 11], 0),
             _ => {}
         },
-        Screen::List { target, kind, page } => match slot {
+        Screen::List { target, kind, page, shown } => match slot {
             45 if page > 0 => open_list(&viewer, target, kind, page - 1),
             49 => open_player(&viewer, target),
             53 => open_list(&viewer, target, kind, page + 1),
             s if s < PAGE => {
-                let mut list = store::load(&target.uuid, kind);
-                list.reverse();
-                if let Some(b) = list.get(page * PAGE + s) {
-                    open_backup(&viewer, target, kind, b.id);
+                // Bind to the backup id rendered in this slot and revalidate it
+                // still exists (by exact id) before opening it. A backup taken
+                // since the render heads a fresh list but cannot shift this slot;
+                // a bound backup since removed selects nothing — refresh this
+                // page instead of opening the neighbour that slid into its place.
+                match shown_backup(&shown, s, |id| store::find(&target.uuid, kind, id).is_some()) {
+                    Some(id) => open_backup(&viewer, target, kind, id),
+                    None if shown.get(s).is_some() => open_list(&viewer, target, kind, page),
+                    None => {}
                 }
             }
             _ => {}
@@ -417,7 +457,7 @@ fn player_name(uuid: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{OpenScreen, Screen, close_screen, screen_for_click, view_of_gui};
+    use super::{OpenScreen, Screen, close_screen, current_display_name, screen_for_click, shown_backup, shown_player, view_of_gui};
     use crate::actions::Target;
     use crate::model::Kind;
     use std::collections::{HashMap, HashSet};
@@ -433,6 +473,58 @@ mod tests {
         assert_eq!(view_of_gui(39), Some(36), "boots");
         assert_eq!(view_of_gui(40), Some(40), "offhand");
         assert_eq!(view_of_gui(45), None, "button row");
+    }
+
+    #[test]
+    fn player_slot_stays_bound_to_shown_uuid_when_earlier_player_arrives_or_leaves() {
+        // Page rendered when Bob headed the sorted rows; Carol was second.
+        let shown = vec![("uuid-b".to_string(), "Bob".to_string()), ("uuid-c".to_string(), "Carol".to_string())];
+        // "Alice" joins (sorts before Bob) between render and click: a fresh
+        // re-sort would put Alice in slot 0 and Bob in slot 1. The bound rows
+        // must still select exactly who was shown, by uuid.
+        assert_eq!(
+            shown_player(&shown, 0),
+            Some(Target { uuid: "uuid-b".into(), name: "Bob".into() })
+        );
+        assert_eq!(
+            shown_player(&shown, 1),
+            Some(Target { uuid: "uuid-c".into(), name: "Carol".into() })
+        );
+        assert_eq!(shown_player(&shown, 2), None, "a slot empty at render selects nobody");
+        // Display name follows the bound uuid, not the recycled username: Bob
+        // renamed away and another account took "Bob" — refreshing by uuid-b
+        // yields Bob's current name, never the new owner's.
+        assert_eq!(
+            current_display_name("Bob", None, Some("Bobby".to_string())),
+            "Bobby",
+            "registry name for the same uuid wins over the stale shown name"
+        );
+        assert_eq!(
+            current_display_name("Bob", Some("BobLive".to_string()), Some("Bobby".to_string())),
+            "BobLive",
+            "live online name for the same uuid wins over the registry"
+        );
+        assert_eq!(
+            current_display_name("Bob", None, None),
+            "Bob",
+            "player gone entirely: shown name is the last known label for that uuid"
+        );
+    }
+
+    #[test]
+    fn backup_slot_stays_bound_when_new_backup_arrives_and_never_shifts_when_removed() {
+        // Newest-first page at render: 30, 29, 28.
+        let shown = vec![30, 29, 28];
+        // Backup 31 is taken between render and click: a fresh newest-first list
+        // would put 31 in slot 0 and shift 30 to slot 1. Slot 0 must stay 30.
+        assert_eq!(shown_backup(&shown, 0, |id| id != 31), Some(30));
+        assert_eq!(shown_backup(&shown, 2, |id| id != 31), Some(28));
+        // The bound backup 30 is removed (capped/expired/deleted) before the
+        // click: slot 0 must select nothing, never the neighbour (29) that
+        // slid into its place in a fresh list.
+        assert_eq!(shown_backup(&shown, 0, |id| id != 30), None);
+        assert_eq!(shown_backup(&shown, 1, |id| id != 30), Some(29), "other bound slots unaffected");
+        assert_eq!(shown_backup(&shown, 3, |_| true), None, "a slot empty at render selects nobody");
     }
 
     #[test]
