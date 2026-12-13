@@ -146,22 +146,43 @@ fn pick_target(
     Some(Target { uuid, name })
 }
 
+fn resolve_with(
+    arg: &str,
+    get_online: impl FnOnce(&str) -> Option<(String, String)>,
+    get_offline: impl FnOnce(&str) -> Option<(String, String)>,
+    note_player: impl FnOnce(&str, &str),
+    known_by_name: impl FnOnce(&str) -> Option<(String, String)>,
+    known_name: impl FnOnce(&str) -> Option<String>,
+) -> Option<Target> {
+    let online = get_online(arg);
+    if let Some(uuid) = normalize_uuid(arg) {
+        return pick_target(Some(uuid.clone()), online, None, None, known_name(&uuid));
+    }
+    if let Some((uuid, name)) = online {
+        return Some(Target { uuid, name });
+    }
+    let host_offline = get_offline(arg);
+    if let Some((uuid, name)) = &host_offline {
+        note_player(uuid, name);
+    }
+    let registry = known_by_name(arg);
+    pick_target(None, None, host_offline, registry, None)
+}
+
 /// A player by online name/uuid, else the host's authoritative offline
 /// identity for that name (noting it in the registry, which evicts any stale
 /// recycled-name entry), else a remembered offline account, else — for an
 /// exact uuid — that uuid named from the registry when known, so menus and
 /// the audit never attribute a backup to a fabricated offline identity.
 fn resolve(arg: &str) -> Option<Target> {
-    let online = server::get_player_info(arg).map(|i| (i.uuid, i.name));
-    if let Some(uuid) = normalize_uuid(arg) {
-        return pick_target(Some(uuid.clone()), online, None, None, store::known_name(&uuid));
-    }
-    let host_offline = player::offline_player(arg);
-    if let Some((uuid, name)) = &host_offline {
-        store::note_player(uuid, name);
-    }
-    let registry = store::known_by_name(arg);
-    pick_target(None, online, host_offline, registry, None)
+    resolve_with(
+        arg,
+        |a| server::get_player_info(a).map(|i| (i.uuid, i.name)),
+        player::offline_player,
+        store::note_player,
+        store::known_by_name,
+        store::known_name,
+    )
 }
 
 fn force_one(actor: &Actor, target: &Target) {
@@ -525,5 +546,33 @@ mod tests {
         assert_eq!(target_candidates(&online, &offline, Some("Zoe".into()), "an", false), vec!["ana".to_string()]);
         // Non-ASCII typed text must not panic on a byte boundary.
         assert!(target_candidates(&online, &offline, None, "é", false).is_empty());
+    }
+
+    #[test]
+    fn online_player_short_circuits_without_offline_or_registry_lookup() {
+        let live_uuid = "00000000-0000-0000-0000-00000000000b";
+        let resolved = resolve_with(
+            "Ana",
+            |_| Some((live_uuid.into(), "Ana".into())),
+            |_| panic!("offline_player must not be called when player is online"),
+            |_, _| panic!("note_player must not be called with stale usercache when player is online"),
+            |_| panic!("known_by_name must not be called when player is online"),
+            |_| panic!("known_name must not be called for non-uuid online lookup"),
+        );
+        assert_eq!(resolved, Some(Target { uuid: live_uuid.into(), name: "Ana".into() }));
+
+        // Offline fallback still queries host offline identity and records it.
+        let offline_uuid = "00000000-0000-0000-0000-00000000000c";
+        let mut noted: Option<(String, String)> = None;
+        let resolved_offline = resolve_with(
+            "Beto",
+            |_| None,
+            |_| Some((offline_uuid.into(), "Beto".into())),
+            |u, n| noted = Some((u.to_string(), n.to_string())),
+            |_| None,
+            |_| panic!("known_name must not be called for non-uuid offline lookup"),
+        );
+        assert_eq!(resolved_offline, Some(Target { uuid: offline_uuid.into(), name: "Beto".into() }));
+        assert_eq!(noted, Some((offline_uuid.into(), "Beto".into())));
     }
 }
