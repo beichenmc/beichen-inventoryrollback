@@ -368,6 +368,7 @@ impl Guest for InventoryRollback {
         events::register(EventKind::EnderChestChanged, Priority::Monitor, false);
         events::register(EventKind::GuiClick, Priority::Normal, false);
         events::register(EventKind::MenuClose, Priority::Normal, false);
+        menu::set_listening(false);
         for p in player::online_players() {
             capture::track(&p.player, &p.name);
         }

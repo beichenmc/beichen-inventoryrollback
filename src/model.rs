@@ -272,11 +272,17 @@ pub fn parse_offset(tz: &str) -> Option<i32> {
         b'-' => (-1, &rest[1..]),
         _ => return None,
     };
+    if !digits.is_ascii() {
+        return None;
+    }
     let (h, m) = match digits.split_once(':') {
         Some((h, m)) => (h, m),
         None if digits.len() == 4 => (&digits[..2], &digits[2..]),
         None => (digits, "0"),
     };
+    if h.is_empty() || m.is_empty() || !h.bytes().all(|b| b.is_ascii_digit()) || !m.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let h: i32 = h.parse().ok()?;
     let m: i32 = m.parse().ok()?;
     (h <= 14 && m < 60).then_some(sign * (h * 60 + m))
@@ -400,6 +406,9 @@ mod tests {
         assert_eq!(parse_offset("UTC+2"), Some(120));
         assert_eq!(parse_offset("GMT-3"), Some(-180));
         assert_eq!(parse_offset("Europe/Madrid"), None);
+        assert_eq!(parse_offset("+-1:00"), None);
+        assert_eq!(parse_offset("+01:-30"), None);
+        assert_eq!(parse_offset("+éé"), None);
     }
 
     #[test]

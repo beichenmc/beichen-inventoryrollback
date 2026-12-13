@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use beichen_plugin_bindings::bindings::beichenmc::plugin::events::{
-    GuiClickEvent, GuiClickResult, GuiKind, MenuCloseEvent,
+    self, EventKind, GuiClickEvent, GuiClickResult, GuiKind, MenuCloseEvent,
 };
 use beichen_plugin_bindings::bindings::beichenmc::plugin::types::GuiItem;
 use beichen_plugin_bindings::bindings::beichenmc::plugin::{gui, inventory, player};
@@ -29,12 +29,12 @@ enum Screen {
     /// `shown` is the exact `(uuid, name)` rows rendered on this page, in slot order.
     /// Clicks bind to these identities, never to a freshly re-sorted list, so a player
     /// joining/leaving or renaming between render and click cannot shift a selection.
-    Players { page: usize, shown: Vec<(String, String)> },
+    Players { page: usize, has_next: bool, shown: Vec<(String, String)> },
     Player { target: Target },
     /// `shown` is the exact backup ids rendered on this page, in slot order (newest
     /// first). A backup taken between render and click heads a fresh list but must not
     /// shift which backup a slot opens.
-    List { target: Target, kind: Kind, page: usize, shown: Vec<i64> },
+    List { target: Target, kind: Kind, page: usize, has_next: bool, shown: Vec<i64> },
     Backup { target: Target, kind: Kind, id: i64 },
     Ender { target: Target, kind: Kind, id: i64 },
 }
@@ -50,8 +50,21 @@ struct OpenScreen {
 /// matches) and on quit.
 static SCREENS: LazyLock<Mutex<HashMap<String, OpenScreen>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Mute or unmute GUI listeners so they only run while at least one rollback menu is open.
+pub fn set_listening(on: bool) {
+    events::set_listening(EventKind::GuiClick, on);
+    events::set_listening(EventKind::MenuClose, on);
+}
+
 pub fn forget(viewer: &str) {
-    SCREENS.lock().remove(viewer);
+    let empty = {
+        let mut screens = SCREENS.lock();
+        screens.remove(viewer);
+        screens.is_empty()
+    };
+    if empty {
+        set_listening(false);
+    }
 }
 
 /// Remove `viewer`'s recorded screen when `closed_instance` matches the open
@@ -97,7 +110,14 @@ pub fn on_close(e: &MenuCloseEvent) {
     if !matches!(e.kind, GuiKind::Simple) {
         return;
     }
-    close_screen(&mut SCREENS.lock(), &e.player, gui_context::event_instance());
+    let empty = {
+        let mut screens = SCREENS.lock();
+        close_screen(&mut screens, &e.player, gui_context::event_instance());
+        screens.is_empty()
+    };
+    if empty {
+        set_listening(false);
+    }
 }
 
 /// JSON text for a menu label: `&` codes, not italic (item names are italic by default).
@@ -127,11 +147,16 @@ fn title(s: &str) -> String {
 
 fn show(viewer: &str, screen: Screen, title_text: &str, rows: i32, items: Vec<GuiItem>) {
     gui::open(viewer, &title(title_text), rows, &items);
-    if let Some(instance) = gui_context::current_instance(viewer) {
-        SCREENS.lock().insert(viewer.to_string(), OpenScreen { instance, screen });
-    } else {
-        SCREENS.lock().remove(viewer);
-    }
+    let Some(instance) = gui_context::current_instance(viewer) else {
+        forget(viewer);
+        return;
+    };
+    SCREENS.lock().insert(viewer.to_string(), OpenScreen { instance, screen });
+    set_listening(true);
+}
+
+fn has_next_page(page: usize, total: usize) -> bool {
+    page.saturating_add(1).saturating_mul(PAGE) < total
 }
 
 fn nav(items: &mut Vec<GuiItem>, page: usize, total: usize, back: bool) {
@@ -141,7 +166,7 @@ fn nav(items: &mut Vec<GuiItem>, page: usize, total: usize, back: bool) {
     if back {
         items.push(item(49, icon("minecraft:barrier", "&cBack", &[])));
     }
-    if (page + 1) * PAGE < total {
+    if has_next_page(page, total) {
         items.push(item(53, icon("minecraft:arrow", "&eNext page", &[])));
     }
 }
@@ -191,6 +216,7 @@ pub fn open_players(viewer: &str, page: usize) {
     let online = player_rows();
     let pages = online.len().div_ceil(PAGE).max(1);
     let page = page.min(pages - 1);
+    let has_next = has_next_page(page, online.len());
     let shown: Vec<(String, String)> = online.iter().skip(page * PAGE).take(PAGE).cloned().collect();
     let mut items: Vec<GuiItem> = shown
         .iter()
@@ -201,7 +227,7 @@ pub fn open_players(viewer: &str, page: usize) {
         })
         .collect();
     nav(&mut items, page, online.len(), false);
-    show(viewer, Screen::Players { page, shown }, "Inventory Rollback", 6, items);
+    show(viewer, Screen::Players { page, has_next, shown }, "Inventory Rollback", 6, items);
 }
 
 pub fn open_player(viewer: &str, target: Target) {
@@ -242,6 +268,7 @@ pub fn open_list(viewer: &str, target: Target, kind: Kind, page: usize) {
     list.reverse();
     let pages = list.len().div_ceil(PAGE).max(1);
     let page = page.min(pages - 1);
+    let has_next = has_next_page(page, list.len());
     let shown: Vec<i64> = list.iter().skip(page * PAGE).take(PAGE).map(|b| b.id).collect();
     let offset = settings::config().utc_offset_min;
     let mut items: Vec<GuiItem> = list
@@ -253,7 +280,7 @@ pub fn open_list(viewer: &str, target: Target, kind: Kind, page: usize) {
         .collect();
     nav(&mut items, page, list.len(), true);
     let t = format!("{} - {}", target.name, kind.label());
-    show(viewer, Screen::List { target, kind, page, shown }, &t, 6, items);
+    show(viewer, Screen::List { target, kind, page, has_next, shown }, &t, 6, items);
 }
 
 /// Backup view slot -> stored inventory slot: the main rows on top, the hotbar under them, then
@@ -330,7 +357,7 @@ fn allowed(viewer: &str, node: &str) -> bool {
     false
 }
 
-/// Route a click in one of this plugin's menus. Always cancelled.
+/// Route a click in one of this plugin's menus. Always cancelled when the event belongs to our menu.
 pub fn on_click(e: &mut GuiClickEvent) {
     if !matches!(e.kind, GuiKind::Simple) {
         return;
@@ -345,14 +372,15 @@ pub fn on_click(e: &mut GuiClickEvent) {
     let Ok(slot) = usize::try_from(e.slot) else { return };
     let shift = e.input == QUICK_MOVE;
     if !player::has_permission(&viewer, nodes::VIEW) {
+        forget(&viewer);
         gui::close(&viewer);
         return;
     }
     let actor = Actor { uuid: Some(viewer.clone()), name: player_name(&viewer) };
     match screen {
-        Screen::Players { page, shown } => match slot {
+        Screen::Players { page, has_next, shown } => match slot {
             45 if page > 0 => open_players(&viewer, page - 1),
-            53 => open_players(&viewer, page + 1),
+            53 if has_next => open_players(&viewer, page + 1),
             s if s < PAGE => {
                 // Bind to the uuid rendered in this slot, never a fresh re-sort:
                 // players inserted/removed/renamed since the render cannot shift it.
@@ -371,10 +399,10 @@ pub fn on_click(e: &mut GuiClickEvent) {
             11..=15 => open_list(&viewer, target, Kind::ALL[slot - 11], 0),
             _ => {}
         },
-        Screen::List { target, kind, page, shown } => match slot {
+        Screen::List { target, kind, page, has_next, shown } => match slot {
             45 if page > 0 => open_list(&viewer, target, kind, page - 1),
             49 => open_player(&viewer, target),
-            53 => open_list(&viewer, target, kind, page + 1),
+            53 if has_next => open_list(&viewer, target, kind, page + 1),
             s if s < PAGE => {
                 // Bind to the backup id rendered in this slot and revalidate it
                 // still exists (by exact id) before opening it. A backup taken
@@ -396,10 +424,13 @@ pub fn on_click(e: &mut GuiClickEvent) {
             let changed = match slot {
                 45 => return open_list(&viewer, target, kind, 0),
                 46 => return open_ender(&viewer, target, kind, id),
-                47 if settings::config().restore_button && allowed(&viewer, nodes::RESTORE) => {
+                47 if settings::config().restore_button
+                    && b.data_version == DATA_VERSION
+                    && allowed(&viewer, nodes::RESTORE) =>
+                {
                     actions::restore_inventory(&actor, &target, kind, &b, shift)
                 }
-                48 if allowed(&viewer, nodes::TELEPORT) => {
+                48 if !b.world.is_empty() && allowed(&viewer, nodes::TELEPORT) => {
                     actions::teleport(&actor, &b);
                     false
                 }
@@ -413,11 +444,11 @@ pub fn on_click(e: &mut GuiClickEvent) {
                     actions::restore_stat(&actor, &target, kind, &b, "xp")
                 }
                 s => {
-                    if let Some(v) = view_of_gui(s)
-                        && allowed(&viewer, nodes::RESTORE)
-                    {
+                    if let Some(v) = view_of_gui(s) {
                         let stack = b.inventory_stacks().swap_remove(v);
-                        actions::give_copy(&actor, &target, &b, &stack);
+                        if !stack.is_empty() && allowed(&viewer, nodes::RESTORE) {
+                            actions::give_copy(&actor, &target, &b, &stack);
+                        }
                     }
                     false
                 }
@@ -432,14 +463,16 @@ pub fn on_click(e: &mut GuiClickEvent) {
             };
             match slot {
                 27 => open_backup(&viewer, target, kind, id),
-                31 if allowed(&viewer, nodes::RESTORE) => {
+                31 if b.data_version == DATA_VERSION && allowed(&viewer, nodes::RESTORE) => {
                     if actions::restore_ender(&actor, &target, kind, &b, shift) {
                         open_ender(&viewer, target, kind, id);
                     }
                 }
-                s if s < 27 && allowed(&viewer, nodes::RESTORE) => {
+                s if s < 27 => {
                     let stack = b.ender_stacks().swap_remove(s);
-                    actions::give_copy(&actor, &target, &b, &stack);
+                    if !stack.is_empty() && allowed(&viewer, nodes::RESTORE) {
+                        actions::give_copy(&actor, &target, &b, &stack);
+                    }
                 }
                 _ => {}
             }
@@ -457,7 +490,10 @@ fn player_name(uuid: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{OpenScreen, Screen, close_screen, current_display_name, screen_for_click, shown_backup, shown_player, view_of_gui};
+    use super::{
+        OpenScreen, PAGE, Screen, close_screen, current_display_name, has_next_page, screen_for_click, shown_backup,
+        shown_player, view_of_gui,
+    };
     use crate::actions::Target;
     use crate::model::Kind;
     use std::collections::{HashMap, HashSet};
@@ -569,5 +605,14 @@ mod tests {
         assert_eq!(screen_for_click(&screens, "viewer", Some(42), Some(99)), None);
         // Matching live click in our own GUI -> routed.
         assert_eq!(screen_for_click(&screens, "viewer", Some(42), Some(42)), Some(backup_screen));
+    }
+
+    #[test]
+    fn pagination_next_page_bounds() {
+        assert!(!has_next_page(0, 0));
+        assert!(!has_next_page(0, PAGE));
+        assert!(has_next_page(0, PAGE + 1));
+        assert!(!has_next_page(1, PAGE + 1));
+        assert!(!has_next_page(usize::MAX, 10));
     }
 }
