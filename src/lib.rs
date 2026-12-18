@@ -312,14 +312,19 @@ fn target_candidates(
     out
 }
 
+fn root_subcommand_candidates(prefix: &str, mut allowed: impl FnMut(&str) -> bool) -> Vec<String> {
+    SUBCOMMANDS
+        .iter()
+        .filter(|(name, node)| prefix_matches(name, prefix) && allowed(node))
+        .map(|(name, _)| (*name).to_string())
+        .collect()
+}
+
 fn tab_complete(sender: &CommandSender, args: &[String]) -> Vec<String> {
     let actor = actor_of(sender);
     match args {
-        [first] => SUBCOMMANDS
-            .iter()
-            .filter(|(name, node)| prefix_matches(name, first) && may(&actor, node))
-            .map(|(name, _)| name.to_string())
-            .collect(),
+        [] => root_subcommand_candidates("", |node| may(&actor, node)),
+        [first] => root_subcommand_candidates(first, |node| may(&actor, node)),
         [sub, name] => {
             let Some(node) = sub_node(sub) else {
                 return Vec::new();
@@ -575,5 +580,69 @@ mod tests {
         );
         assert_eq!(resolved_offline, Some(Target { uuid: offline_uuid.into(), name: "Beto".into() }));
         assert_eq!(noted, Some((offline_uuid.into(), "Beto".into())));
+    }
+
+    #[test]
+    fn root_subcommand_candidates_filter_by_prefix_and_permission() {
+        let all = root_subcommand_candidates("", |_| true);
+        assert_eq!(all, vec!["restore", "forcebackup", "enable", "disable", "reload", "help"]);
+
+        let r_prefix = root_subcommand_candidates("re", |_| true);
+        assert_eq!(r_prefix, vec!["restore", "reload"]);
+
+        let view_only = root_subcommand_candidates("", |node| node == nodes::VIEW);
+        assert_eq!(view_only, vec!["restore", "help"]);
+
+        let denied = root_subcommand_candidates("", |_| false);
+        assert!(denied.is_empty());
+    }
+
+    #[test]
+    fn plugin_manifest_declares_brigadier_trees_for_all_command_aliases() {
+        let manifest = include_str!("../plugin.toml");
+        let body: String = manifest
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let roots = ["inventoryrollbackplus", "inventoryrollback", "ir", "irp"];
+        assert!(
+            !body.lines().any(|l| l.trim_start().starts_with("commands =")),
+            "manifest should use [[command]] Brigadier trees instead of flat commands = [...]"
+        );
+
+        let blocks: Vec<&str> = body.split("[[command]]").skip(1).collect();
+        assert_eq!(blocks.len(), roots.len(), "expected one [[command]] block per command root");
+
+        for root in roots {
+            let name_line = format!("name = \"{root}\"");
+            let block = blocks
+                .iter()
+                .find(|b| b.contains(&name_line))
+                .unwrap_or_else(|| panic!("missing [[command]] block for {root}"));
+
+            for &(sub, perm) in &SUBCOMMANDS {
+                let sub_path = format!("path = \"{sub}\"");
+                assert!(block.contains(&sub_path), "missing Brigadier subcommand {sub} for /{root}");
+
+                let perm_entry = format!("\"{root} {sub}\" = \"{perm}\"");
+                assert!(
+                    manifest.contains(&perm_entry),
+                    "missing per-subcommand permission {perm_entry}"
+                );
+            }
+            assert!(
+                block.contains("{ path = \"restore\", args = [{ name = \"player\", type = \"player\" }] }"),
+                "/{root} restore must declare typed player argument"
+            );
+            assert!(
+                block.contains("{ path = \"forcebackup\", args = [{ name = \"player\", type = \"player\" }] }"),
+                "/{root} forcebackup must declare typed player argument"
+            );
+            assert!(
+                block.contains("{ path = \"forcebackup all\" }"),
+                "/{root} forcebackup must declare literal 'all' completion"
+            );
+        }
     }
 }

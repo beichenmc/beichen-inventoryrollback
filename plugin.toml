@@ -1,9 +1,59 @@
-# inventoryrollback — Inventory backup and restore plugin. Advertise the
-# aliases to operators or anyone with a usable action. Subcommands and GUI
-# clicks still resolve the individual node, including explicit denies. Backups live in
+# inventoryrollback — Independent Rust/WASM inventory backup and restore plugin.
+# Each command declares a `[[command]]` Brigadier subcommand tree with typed
+# player arguments so Minecraft clients get full native tab-completion and
+# permission-filtered literals. Subcommands and GUI clicks still resolve the
+# individual permission node, including explicit denies. Backups live in
 # plugins/inventoryrollback/backups/<uuid>/<type>.jsonl, the restore audit in
-# plugins/inventoryrollback/restores.log, the settings in config.yml / messages.yml (both optional).
-commands = ["inventoryrollbackplus", "inventoryrollback", "ir", "irp"]
+# plugins/inventoryrollback/restores.log, and optional settings in
+# config.yml / messages.yml.
+
+[[command]]
+name = "inventoryrollbackplus"
+sub = [
+    { path = "restore", args = [{ name = "player", type = "player" }] },
+    { path = "forcebackup", args = [{ name = "player", type = "player" }] },
+    { path = "forcebackup all" },
+    { path = "enable" },
+    { path = "disable" },
+    { path = "reload" },
+    { path = "help" },
+]
+
+[[command]]
+name = "inventoryrollback"
+sub = [
+    { path = "restore", args = [{ name = "player", type = "player" }] },
+    { path = "forcebackup", args = [{ name = "player", type = "player" }] },
+    { path = "forcebackup all" },
+    { path = "enable" },
+    { path = "disable" },
+    { path = "reload" },
+    { path = "help" },
+]
+
+[[command]]
+name = "ir"
+sub = [
+    { path = "restore", args = [{ name = "player", type = "player" }] },
+    { path = "forcebackup", args = [{ name = "player", type = "player" }] },
+    { path = "forcebackup all" },
+    { path = "enable" },
+    { path = "disable" },
+    { path = "reload" },
+    { path = "help" },
+]
+
+[[command]]
+name = "irp"
+sub = [
+    { path = "restore", args = [{ name = "player", type = "player" }] },
+    { path = "forcebackup", args = [{ name = "player", type = "player" }] },
+    { path = "forcebackup all" },
+    { path = "enable" },
+    { path = "disable" },
+    { path = "reload" },
+    { path = "help" },
+]
 
 [permissions]
 "inventoryrollbackplus.viewbackups" = "op"
@@ -16,6 +66,33 @@ commands = ["inventoryrollbackplus", "inventoryrollback", "ir", "irp"]
 
 [command-permissions]
 "inventoryrollbackplus" = ["inventoryrollbackplus.viewbackups", "inventoryrollbackplus.forcebackup", "inventoryrollbackplus.enable", "inventoryrollbackplus.disable", "inventoryrollbackplus.reload"]
+"inventoryrollbackplus restore" = "inventoryrollbackplus.viewbackups"
+"inventoryrollbackplus forcebackup" = "inventoryrollbackplus.forcebackup"
+"inventoryrollbackplus enable" = "inventoryrollbackplus.enable"
+"inventoryrollbackplus disable" = "inventoryrollbackplus.disable"
+"inventoryrollbackplus reload" = "inventoryrollbackplus.reload"
+"inventoryrollbackplus help" = "inventoryrollbackplus.viewbackups"
+
 "inventoryrollback" = ["inventoryrollbackplus.viewbackups", "inventoryrollbackplus.forcebackup", "inventoryrollbackplus.enable", "inventoryrollbackplus.disable", "inventoryrollbackplus.reload"]
+"inventoryrollback restore" = "inventoryrollbackplus.viewbackups"
+"inventoryrollback forcebackup" = "inventoryrollbackplus.forcebackup"
+"inventoryrollback enable" = "inventoryrollbackplus.enable"
+"inventoryrollback disable" = "inventoryrollbackplus.disable"
+"inventoryrollback reload" = "inventoryrollbackplus.reload"
+"inventoryrollback help" = "inventoryrollbackplus.viewbackups"
+
 "ir" = ["inventoryrollbackplus.viewbackups", "inventoryrollbackplus.forcebackup", "inventoryrollbackplus.enable", "inventoryrollbackplus.disable", "inventoryrollbackplus.reload"]
+"ir restore" = "inventoryrollbackplus.viewbackups"
+"ir forcebackup" = "inventoryrollbackplus.forcebackup"
+"ir enable" = "inventoryrollbackplus.enable"
+"ir disable" = "inventoryrollbackplus.disable"
+"ir reload" = "inventoryrollbackplus.reload"
+"ir help" = "inventoryrollbackplus.viewbackups"
+
 "irp" = ["inventoryrollbackplus.viewbackups", "inventoryrollbackplus.forcebackup", "inventoryrollbackplus.enable", "inventoryrollbackplus.disable", "inventoryrollbackplus.reload"]
+"irp restore" = "inventoryrollbackplus.viewbackups"
+"irp forcebackup" = "inventoryrollbackplus.forcebackup"
+"irp enable" = "inventoryrollbackplus.enable"
+"irp disable" = "inventoryrollbackplus.disable"
+"irp reload" = "inventoryrollbackplus.reload"
+"irp help" = "inventoryrollbackplus.viewbackups"

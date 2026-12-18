@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.4 - 2026-12-18
+
+### Fixed
+- Declare Brigadier `[[command]]` subcommand trees (`restore [player]`, `forcebackup <player|all>`, `enable`, `disable`, `reload`, `help`) with typed `{ type = "player" }` arguments and per-subcommand `[command-permissions]` in `plugin.toml` for `/irp`, `/ir`, `/inventoryrollback`, and `/inventoryrollbackplus` so Minecraft clients get full native tab-completion.
+- Handle empty argument slices in `on_tab_complete` and add unit tests covering subcommand/permission filtering and manifest Brigadier declarations.
+
 ## 0.1.2 - 2026-12-12
 
 ### Fixed
