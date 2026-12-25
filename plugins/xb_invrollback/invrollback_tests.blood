@@ -1,0 +1,516 @@
+namespace xb_invrollback
+
+priv fn fire_snapshot_event(
+    mut ctx: xb_api.HotPluginContext,
+    event_kind: u32,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    reason: str,
+    inv: str,
+    health: f32,
+    gamemode: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> i32 {
+    ctx.prepare_event(event_kind, tick, 1u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.text_arg = xb_api.own_str(reason)
+    ctx.actor_inventory_snap = xb_api.own_str(inv)
+    ctx.actor_health = health
+    ctx.actor_gamemode = gamemode
+    ctx.pos_x = x
+    ctx.pos_y = y
+    ctx.pos_z = z
+    handle_event(mut ctx)
+}
+
+priv fn fire_command(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    op_level: u8,
+    cmd: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, tick, 1u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_op_level = op_level
+    ctx.text_arg = xb_api.own_str(cmd)
+    handle_event(mut ctx)
+}
+
+test "abi_version matches HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+}
+
+test "auto captures death join quit snapshots with full lossless fields" {
+    let ctx = xb_api.HotPluginContext.new("xb_invrollback")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert is_enabled(ctx)
+
+    // Join capture
+    assert fire_snapshot_event(
+        mut ctx,
+        xb_api.HOT_EVENT_PLAYER_JOIN,
+        10u64,
+        7u64,
+        "Alice",
+        "login",
+        "inv|join;slot0=bread:8",
+        20.0f32,
+        0u8,
+        1.25,
+        64.5,
+        -3.75,
+    ) == xb_api.HOT_RET_ALLOW
+
+    // Death capture (reason containing delimiter characters tests KV isolation)
+    assert fire_snapshot_event(
+        mut ctx,
+        xb_api.HOT_EVENT_PLAYER_DEATH,
+        25u64,
+        7u64,
+        "Alice",
+        "fell|from;high",
+        "inv|death;slot0=diamond_sword:1",
+        12.5f32,
+        0u8,
+        100.5,
+        72.25,
+        -250.125,
+    ) == xb_api.HOT_RET_ALLOW
+
+    // Quit capture
+    assert fire_snapshot_event(
+        mut ctx,
+        xb_api.HOT_EVENT_PLAYER_QUIT,
+        40u64,
+        7u64,
+        "Alice",
+        "disconnect",
+        "inv|quit;empty",
+        18.0f32,
+        1u8,
+        10.0,
+        65.0,
+        20.0,
+    ) == xb_api.HOT_RET_ALLOW
+
+    assert total_snapshot_count(ctx) == 3u64
+    assert ring_ids(ctx, "alice", CAT_JOIN).len() == 1u64
+    assert ring_ids(ctx, "alice", CAT_DEATH).len() == 1u64
+    assert ring_ids(ctx, "alice", CAT_QUIT).len() == 1u64
+
+    let .Some(death) = latest_snapshot(ctx, "Alice", .Some(xb_api.own_str(CAT_DEATH))) else {
+        assert false
+        return
+    }
+    assert death.tick == 25u64
+    assert death.player == "Alice"
+    assert death.category == CAT_DEATH
+    assert death.reason == "fell|from;high"
+    assert death.inv == "inv|death;slot0=diamond_sword:1"
+    assert death.health == 12.5f32
+    assert death.gamemode == 0u8
+    assert death.x == 100.5
+    assert death.y == 72.25
+    assert death.z == -250.125
+}
+
+test "ring buffer evicts oldest join and death snapshots and removes evicted kv keys" {
+    let ctx = xb_api.HotPluginContext.new("xb_invrollback")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // 14 join backups -> cap 10 retains IDs 5..14, evicts IDs 1..4
+    for i in 1u64..=14u64 {
+        assert fire_snapshot_event(
+            mut ctx,
+            xb_api.HOT_EVENT_PLAYER_JOIN,
+            i * 10u64,
+            1u64,
+            "Bob",
+            "join-$i",
+            "inv-join-$i",
+            20.0f32,
+            0u8,
+            i.to_f64(),
+            64.0,
+            0.0,
+        ) == xb_api.HOT_RET_ALLOW
+    }
+    let join_ids = ring_ids(ctx, "Bob", CAT_JOIN)
+    assert join_ids.len() == CAP_JOIN
+    assert join_ids[0] == 5u64
+    assert join_ids[9] == 14u64
+    assert load_snapshot(ctx, 1u64) is .None
+    assert load_snapshot(ctx, 4u64) is .None
+    assert ctx.kv.get_view("ir:snap:1:inv") is .None
+    assert ctx.kv.get_view("ir:snap:4:meta") is .None
+    assert load_snapshot(ctx, 5u64) is .Some(s5) && s5.inv == "inv-join-5"
+
+    // 55 death backups -> cap 50 retains newest 50, evicts oldest 5
+    for j in 1u64..=55u64 {
+        assert fire_snapshot_event(
+            mut ctx,
+            xb_api.HOT_EVENT_PLAYER_DEATH,
+            1000u64 + j,
+            1u64,
+            "Bob",
+            "death-$j",
+            "inv-death-$j",
+            10.0f32,
+            0u8,
+            j.to_f64(),
+            70.0,
+            0.0,
+        ) == xb_api.HOT_RET_ALLOW
+    }
+    let death_ids = ring_ids(ctx, "Bob", CAT_DEATH)
+    assert death_ids.len() == CAP_DEATH
+    assert death_ids[0] == 20u64
+    assert death_ids[49] == 69u64
+    assert load_snapshot(ctx, 15u64) is .None
+    assert load_snapshot(ctx, 19u64) is .None
+    assert load_snapshot(ctx, 20u64) is .Some(d20) && d20.inv == "inv-death-6"
+    assert total_snapshot_count(ctx) == CAP_JOIN + CAP_DEATH
+}
+
+test "restore command emits RestoreInventory SetHealth and optional Teleport" {
+    let ctx = xb_api.HotPluginContext.new("xb_invrollback")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert fire_snapshot_event(
+        mut ctx,
+        xb_api.HOT_EVENT_PLAYER_DEATH,
+        50u64,
+        42u64,
+        "Charlie",
+        "creeper",
+        "slot0=netherite_pickaxe:1",
+        14.0f32,
+        0u8,
+        12.5,
+        68.0,
+        -99.25,
+    ) == xb_api.HOT_RET_ALLOW
+
+    assert fire_snapshot_event(
+        mut ctx,
+        xb_api.HOT_EVENT_PLAYER_DEATH,
+        90u64,
+        42u64,
+        "Charlie",
+        "lava",
+        "slot0=cobblestone:64",
+        6.0f32,
+        0u8,
+        50.0,
+        11.0,
+        200.0,
+    ) == xb_api.HOT_RET_ALLOW
+
+    // /ir restore Charlie death (no tp -> RestoreInventory + SetHealth only)
+    assert fire_command(mut ctx, 100u64, 1u64, "Admin", 2u8, "/ir restore Charlie death") == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command && ctx.cancel_event
+    assert ctx.reply_text.contains("#2")
+    assert ctx.actions.len() == 2u64
+    assert ctx.actions[0] is .RestoreInventory { target, serialized }
+        && target == 42u64 && serialized == "slot0=cobblestone:64"
+    assert ctx.actions[1] is .SetHealth { target, health, food }
+        && target == 42u64 && health == 6.0f32 && food == 20i32
+
+    // /irp restore Charlie death 1 tp -> exact ID #1 with Teleport emitted!
+    assert fire_command(mut ctx, 101u64, 1u64, "Admin", 2u8, "/irp restore Charlie death 1 tp") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("#1")
+    assert ctx.reply_text.contains("+ tp")
+    assert ctx.actions.len() == 3u64
+    assert ctx.actions[0] is .RestoreInventory { target, serialized }
+        && target == 42u64 && serialized == "slot0=netherite_pickaxe:1"
+    assert ctx.actions[1] is .SetHealth { target, health, food }
+        && target == 42u64 && health == 14.0f32 && food == 20i32
+    assert ctx.actions[2] is .Teleport { target, x, y, z, yaw, pitch }
+        && target == 42u64 && x == 12.5 && y == 68.0 && z == -99.25 && yaw == 0.0f32 && pitch == 0.0f32
+
+    // /inventoryrollbackplus restore Charlie death @2 -> second newest (#1)
+    assert fire_command(mut ctx, 102u64, 1u64, "Admin", 2u8, "/inventoryrollbackplus restore Charlie death @2") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions.len() == 2u64
+    assert ctx.actions[0] is .RestoreInventory { serialized, .. } && serialized == "slot0=netherite_pickaxe:1"
+
+    // /inventoryrollback list Charlie death
+    assert fire_command(mut ctx, 103u64, 1u64, "Admin", 2u8, "/inventoryrollback list Charlie death") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("#2 [death] tick=90")
+    assert ctx.reply_text.contains("#1 [death] tick=50")
+}
+
+test "forcebackup single and all plus cap enforcement" {
+    let ctx = xb_api.HotPluginContext.new("xb_invrollback")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert fire_snapshot_event(
+        mut ctx,
+        xb_api.HOT_EVENT_PLAYER_JOIN,
+        10u64,
+        1u64,
+        "Alice",
+        "join",
+        "alice-inv",
+        20.0f32,
+        0u8,
+        1.0,
+        64.0,
+        1.0,
+    ) == xb_api.HOT_RET_ALLOW
+
+    assert fire_snapshot_event(
+        mut ctx,
+        xb_api.HOT_EVENT_PLAYER_JOIN,
+        11u64,
+        2u64,
+        "Bob",
+        "join",
+        "bob-inv",
+        19.0f32,
+        0u8,
+        2.0,
+        64.0,
+        2.0,
+    ) == xb_api.HOT_RET_ALLOW
+
+    // Force backup for self (uses live actor inventory)
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 20u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.actor_op_level = 2u8
+    ctx.actor_inventory_snap = xb_api.own_str("alice-live-inv")
+    ctx.actor_health = 17.5f32
+    ctx.text_arg = xb_api.own_str("/ir forcebackup")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Created force backup")
+    assert latest_snapshot(ctx, "Alice", .Some(xb_api.own_str(CAT_FORCE))) is .Some(fs)
+        && fs.inv == "alice-live-inv" && fs.health == 17.5f32
+
+    // Force backup all online players
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 21u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.actor_op_level = 2u8
+    ctx.actor_inventory_snap = xb_api.own_str("alice-live-2")
+    ctx.online_players.push(xb_api.own_str("Alice"))
+    ctx.online_players.push(xb_api.own_str("Bob"))
+    ctx.text_arg = xb_api.own_str("/ir forcebackup all")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Created 2 manual force backup(s)")
+    assert latest_snapshot(ctx, "Bob", .Some(xb_api.own_str(CAT_FORCE))) is .Some(bf)
+        && bf.inv == "bob-inv" && bf.health == 19.0f32
+
+    // Exceed force cap (10) -> oldest force snapshots evicted
+    for k in 0u64..12u64 {
+        assert fire_command(mut ctx, 30u64 + k, 1u64, "Alice", 2u8, "/ir forcebackup Alice") == xb_api.HOT_RET_CANCEL
+    }
+    assert ring_ids(ctx, "Alice", CAT_FORCE).len() == CAP_FORCE
+}
+
+test "disable enable non-op denial and reload persistence" {
+    let ctx = xb_api.HotPluginContext.new("xb_invrollback")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Non-op denied
+    assert fire_command(mut ctx, 1u64, 99u64, "Guest", 0u8, "/ir disable") == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command && ctx.cancel_event
+    assert ctx.reply_text.contains("permission")
+    assert is_enabled(ctx)
+    assert ctx.actions.is_empty()
+
+    // Non-ir command passes through untouched
+    assert fire_command(mut ctx, 2u64, 99u64, "Guest", 0u8, "/say hi") == xb_api.HOT_RET_ALLOW
+    assert !ctx.handled_command && !ctx.cancel_event
+
+    // Op disables auto-capture
+    assert fire_command(mut ctx, 3u64, 1u64, "Admin", 2u8, "/ir disable") == xb_api.HOT_RET_CANCEL
+    assert !is_enabled(ctx)
+
+    // Death/join/quit while disabled do NOT create snapshots
+    assert fire_snapshot_event(
+        mut ctx,
+        xb_api.HOT_EVENT_PLAYER_DEATH,
+        4u64,
+        10u64,
+        "Dana",
+        "void",
+        "dana-inv",
+        0.0f32,
+        0u8,
+        0.0,
+        -64.0,
+        0.0,
+    ) == xb_api.HOT_RET_ALLOW
+    assert total_snapshot_count(ctx) == 0u64
+
+    // Live reload preserves disabled flag!
+    ctx.reload_count = 1u64
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 5u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !is_enabled(ctx)
+
+    // Op enables auto-capture and captures snapshot
+    assert fire_command(mut ctx, 6u64, 1u64, "Admin", 2u8, "/ir enable") == xb_api.HOT_RET_CANCEL
+    assert is_enabled(ctx)
+    assert fire_snapshot_event(
+        mut ctx,
+        xb_api.HOT_EVENT_PLAYER_DEATH,
+        7u64,
+        10u64,
+        "Dana",
+        "skeleton",
+        "dana-inv-2",
+        15.0f32,
+        0u8,
+        5.0,
+        64.0,
+        5.0,
+    ) == xb_api.HOT_RET_ALLOW
+    assert total_snapshot_count(ctx) == 1u64
+
+    // Reload preserves snapshots and enabled flag
+    ctx.reload_count = 2u64
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 8u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert is_enabled(ctx)
+    assert total_snapshot_count(ctx) == 1u64
+    assert fire_command(mut ctx, 9u64, 1u64, "Admin", 2u8, "/ir reload") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("backups=1")
+    assert ctx.reply_text.contains("state=enabled")
+
+    // Help subcommand
+    assert fire_command(mut ctx, 10u64, 1u64, "Admin", 2u8, "/ir help") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("/ir restore")
+}
+
+priv fn fuzz_name(idx: u64) -> str {
+    if idx == 0u64 { "Alice" } else { "Bob" }
+}
+
+priv fn run_fuzz_ops(ops: [u8]) -> (u64, bool, u64, u64) {
+    let ctx = xb_api.HotPluginContext.new("xb_invrollback")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    for idx in 0u64..ops.len() {
+        let step = idx + 1u64
+        let b = ops[idx].to_u64()
+        let op = b % 8u64
+        let p_idx = (b / 8u64) % 2u64
+        let pid = p_idx + 1u64
+        let pname = fuzz_name(p_idx)
+
+        if op == 0u64 {
+            assert fire_snapshot_event(
+                mut ctx,
+                xb_api.HOT_EVENT_PLAYER_DEATH,
+                step,
+                pid,
+                pname,
+                "d-$step",
+                "inv-d-$step",
+                10.0f32,
+                0u8,
+                step.to_f64(),
+                64.0,
+                0.0,
+            ) == xb_api.HOT_RET_ALLOW
+        } else if op == 1u64 {
+            assert fire_snapshot_event(
+                mut ctx,
+                xb_api.HOT_EVENT_PLAYER_JOIN,
+                step,
+                pid,
+                pname,
+                "j-$step",
+                "inv-j-$step",
+                20.0f32,
+                0u8,
+                0.0,
+                64.0,
+                0.0,
+            ) == xb_api.HOT_RET_ALLOW
+        } else if op == 2u64 {
+            assert fire_snapshot_event(
+                mut ctx,
+                xb_api.HOT_EVENT_PLAYER_QUIT,
+                step,
+                pid,
+                pname,
+                "q-$step",
+                "inv-q-$step",
+                15.0f32,
+                0u8,
+                0.0,
+                64.0,
+                0.0,
+            ) == xb_api.HOT_RET_ALLOW
+        } else if op == 3u64 {
+            assert fire_command(mut ctx, step, pid, pname, 2u8, "/ir forcebackup $pname") == xb_api.HOT_RET_CANCEL
+        } else if op == 4u64 {
+            assert fire_command(mut ctx, step, 9u64, "Op", 2u8, "/ir restore $pname death tp") == xb_api.HOT_RET_CANCEL
+        } else if op == 5u64 {
+            assert fire_command(mut ctx, step, 9u64, "Op", 2u8, "/ir list $pname") == xb_api.HOT_RET_CANCEL
+        } else if op == 6u64 {
+            let cmd = if (b / 16u64) % 2u64 == 0u64 { "/ir disable" } else { "/ir enable" }
+            assert fire_command(mut ctx, step, 9u64, "Op", 2u8, cmd) == xb_api.HOT_RET_CANCEL
+        } else {
+            let before_total = total_snapshot_count(ctx)
+            let before_enabled = is_enabled(ctx)
+            ctx.reload_count += 1u64
+            ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, step, 2u64)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            assert total_snapshot_count(ctx) == before_total
+            assert is_enabled(ctx) == before_enabled
+        }
+
+        // Ring buffer caps must always hold for every player and category.
+        assert ring_ids(ctx, pname, CAT_DEATH).len() <= CAP_DEATH
+        assert ring_ids(ctx, pname, CAT_JOIN).len() <= CAP_JOIN
+        assert ring_ids(ctx, pname, CAT_QUIT).len() <= CAP_QUIT
+        assert ring_ids(ctx, pname, CAT_FORCE).len() <= CAP_FORCE
+    }
+
+    (total_snapshot_count(ctx), is_enabled(ctx), ctx.reload_count, ctx.events_handled)
+}
+
+/// Pure-Blood VM-fuzzable invariant & determinism test.
+test "fuzz invrollback ring buffer and reload invariants" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ops = random.bytes(64u64)
+    let r1 = run_fuzz_ops(ops.view_of())
+    let r2 = run_fuzz_ops(ops.view_of())
+    assert r1 == r2
+}
+
+test "player quit clears stale ir:pid mapping" {
+    let ctx = xb_api.HotPluginContext.new("xb_invrollback")
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 1u64, 1u64)
+    ctx.actor_id = 42u64
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.actor_inventory_snap = xb_api.own_str("sel=0;0:minecraft:diamond:1:0:0")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert resolve_player_id(ctx, "Alice") == 42u64
+
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_QUIT, 2u64, 0u64)
+    ctx.actor_id = 42u64
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.actor_inventory_snap = xb_api.own_str("sel=0;0:minecraft:diamond:1:0:0")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !ctx.counters.contains("ir:pid:alice")
+    ctx.actor_id = 0u64
+    ctx.actor_name = xb_api.own_str("Admin")
+    assert resolve_player_id(ctx, "Alice") == 0u64
+}

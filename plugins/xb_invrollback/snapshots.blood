@@ -1,0 +1,633 @@
+/// Pure-Blood ring-buffer inventory backup & rollback engine for XBeichen (`caps: []`).
+///
+/// All persistent state lives strictly inside `xb_api.HotPluginContext` with every
+/// key and string value heap-copied via `xb_api.own_str(...)` so live `/xreload`
+/// swaps preserve backups without dangling `.rodata` pointers:
+/// - `ctx.flags["enabled"]`: global auto-capture toggle (default `true`)
+/// - `ctx.counters["ir:next_id"]`: monotonic backup ID allocator (starts at `1`)
+/// - `ctx.lists["ir:players"]`: deduplicated lowercase player names with backups
+/// - `ctx.kv["ir:display:<lower>"]`: last observed display-case player name
+/// - `ctx.counters["ir:pid:<lower>"]`: last observed player connection ID
+/// - `ctx.lists["ir:ring:<lower>:<cat>"]`: ordered backup IDs (oldest at index 0)
+/// - `ctx.kv["ir:snap:<id>:meta"]`: `<id>|<tick>|<hp_bits>|<gm>|<x_bits>|<y_bits>|<z_bits>`
+/// - `ctx.kv["ir:snap:<id>:player"]`: player display name at capture time
+/// - `ctx.kv["ir:snap:<id>:cat"]`: category (`death`, `join`, `quit`, `force`)
+/// - `ctx.kv["ir:snap:<id>:reason"]`: raw cause/reason text
+/// - `ctx.kv["ir:snap:<id>:inv"]`: raw serialized inventory string
+namespace xb_invrollback
+
+pub const PLUGIN_VERSION_LABEL: str = "v1.0.0-alpha.1"
+pub const MIN_OP_LEVEL: u8 = 2u8
+
+pub const FLAG_ENABLED: str = "enabled"
+pub const COUNTER_NEXT_ID: str = "ir:next_id"
+pub const LIST_KNOWN_PLAYERS: str = "ir:players"
+
+pub const CAT_DEATH: str = "death"
+pub const CAT_JOIN: str = "join"
+pub const CAT_QUIT: str = "quit"
+pub const CAT_FORCE: str = "force"
+
+pub const CAP_DEATH: u64 = 50u64
+pub const CAP_JOIN: u64 = 10u64
+pub const CAP_QUIT: u64 = 10u64
+pub const CAP_FORCE: u64 = 10u64
+
+pub const DEFAULT_FOOD_LEVEL: i32 = 20i32
+pub const MAX_LIST_DISPLAY: u64 = 10u64
+
+/// Decoded inventory snapshot record.
+@derive(Show)
+pub struct BackupSnapshot {
+    pub id: u64,
+    pub tick: u64,
+    pub player: str,
+    pub category: str,
+    pub reason: str,
+    pub inv: str,
+    pub health: f32,
+    pub gamemode: u8,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// Returns an ASCII-lowercased heap-owned copy of `s`.
+pub fn to_lower_ascii(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Normalizes a category name if it is one of `death`, `join`, `quit`, `force`.
+pub fn normalize_category(raw: str) -> Option<str> {
+    let lower = to_lower_ascii(raw)
+    if lower == CAT_DEATH {
+        .Some(xb_api.own_str(CAT_DEATH))
+    } else if lower == CAT_JOIN {
+        .Some(xb_api.own_str(CAT_JOIN))
+    } else if lower == CAT_QUIT {
+        .Some(xb_api.own_str(CAT_QUIT))
+    } else if lower == CAT_FORCE {
+        .Some(xb_api.own_str(CAT_FORCE))
+    } else {
+        .None
+    }
+}
+
+/// Returns the ring-buffer retention cap for `category`.
+pub fn category_cap(category: str) -> u64 {
+    if category == CAT_DEATH {
+        CAP_DEATH
+    } else if category == CAT_JOIN {
+        CAP_JOIN
+    } else if category == CAT_QUIT {
+        CAP_QUIT
+    } else if category == CAT_FORCE {
+        CAP_FORCE
+    } else {
+        0u64
+    }
+}
+
+priv fn ring_key(lower_player: str, category: str) -> str {
+    xb_api.own_str("ir:ring:$lower_player:$category")
+}
+
+priv fn display_key(lower_player: str) -> str {
+    xb_api.own_str("ir:display:$lower_player")
+}
+
+priv fn pid_key(lower_player: str) -> str {
+    xb_api.own_str("ir:pid:$lower_player")
+}
+
+priv fn snap_meta_key(id_str: str) -> str {
+    xb_api.own_str("ir:snap:$id_str:meta")
+}
+
+priv fn snap_player_key(id_str: str) -> str {
+    xb_api.own_str("ir:snap:$id_str:player")
+}
+
+priv fn snap_cat_key(id_str: str) -> str {
+    xb_api.own_str("ir:snap:$id_str:cat")
+}
+
+priv fn snap_reason_key(id_str: str) -> str {
+    xb_api.own_str("ir:snap:$id_str:reason")
+}
+
+priv fn snap_inv_key(id_str: str) -> str {
+    xb_api.own_str("ir:snap:$id_str:inv")
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn all_categories() -> Vec<str> {
+    [
+        xb_api.own_str(CAT_DEATH),
+        xb_api.own_str(CAT_JOIN),
+        xb_api.own_str(CAT_QUIT),
+        xb_api.own_str(CAT_FORCE),
+    ]
+}
+
+/// Ensures default flags, counters, and index lists exist without clobbering
+/// state preserved across live `/xreload`.
+pub fn ensure_defaults(mut ctx: xb_api.HotPluginContext) {
+    if !ctx.flags.contains(FLAG_ENABLED) {
+        ctx.flags.insert(xb_api.own_str(FLAG_ENABLED), true)
+    }
+    if !ctx.counters.contains(COUNTER_NEXT_ID) {
+        ctx.counters.insert(xb_api.own_str(COUNTER_NEXT_ID), 1i64)
+    }
+    if !ctx.lists.contains(LIST_KNOWN_PLAYERS) {
+        ctx.lists.insert(xb_api.own_str(LIST_KNOWN_PLAYERS), [])
+    }
+}
+
+/// Returns whether automatic capture on death/join/quit is currently enabled.
+pub fn is_enabled(ctx: xb_api.HotPluginContext) -> bool {
+    ctx.flags.lookup(FLAG_ENABLED) ?? true
+}
+
+/// Updates the global auto-capture toggle.
+pub fn set_enabled(mut ctx: xb_api.HotPluginContext, enabled: bool) {
+    ctx.flags.insert(xb_api.own_str(FLAG_ENABLED), enabled)
+}
+
+/// Records the player's display casing, last known connection ID, and index entry.
+pub fn remember_player(mut ctx: xb_api.HotPluginContext, player_name: str, player_id: u64) {
+    if player_name.is_empty() {
+        return
+    }
+    let lower = to_lower_ascii(player_name)
+    ctx.kv.insert(display_key(lower), xb_api.own_str(player_name))
+    if player_id != 0u64 {
+        ctx.counters.insert(pid_key(lower), player_id.cast_signed())
+    }
+    let next: Vec<str> = []
+    let found = false
+    if ctx.lists.get_view(LIST_KNOWN_PLAYERS) is .Some(existing) {
+        for i in 0..existing.len() {
+            let item = xb_api.own_str(existing[i])
+            if item == lower {
+                found = true
+            }
+            next.push(move item)
+        }
+    }
+    if !found {
+        next.push(xb_api.own_str(lower))
+    }
+    ctx.lists.insert(xb_api.own_str(LIST_KNOWN_PLAYERS), move next)
+}
+
+/// Resolves the last observed display name for `player_name`, preserving casing.
+pub fn display_name_for(ctx: xb_api.HotPluginContext, player_name: str) -> str {
+    let lower = to_lower_ascii(player_name)
+    match ctx.kv.get_view("ir:display:$lower") {
+        .Some(saved) => xb_api.own_str(saved),
+        .None => xb_api.own_str(player_name),
+    }
+}
+
+/// Resolves a player's connection ID from persistent state or current event fields.
+pub fn resolve_player_id(ctx: xb_api.HotPluginContext, player_name: str) -> u64 {
+    let lower = to_lower_ascii(player_name)
+    if lower.is_empty() {
+        return 0u64
+    }
+    if ctx.counters.lookup("ir:pid:$lower") is .Some(raw) {
+        if raw > 0i64 {
+            return raw.cast_unsigned()
+        }
+    }
+    if ctx.actor_id != 0u64 && to_lower_ascii(ctx.actor_name) == lower {
+        return ctx.actor_id
+    }
+    if ctx.target_id != 0u64 && to_lower_ascii(ctx.target_name) == lower {
+        return ctx.target_id
+    }
+    0u64
+}
+
+priv fn alloc_backup_id(mut ctx: xb_api.HotPluginContext) -> u64 {
+    let cur = ctx.counters.lookup(COUNTER_NEXT_ID) ?? 1i64
+    let id = if cur > 0i64 { cur.cast_unsigned() } else { 1u64 }
+    ctx.counters.insert(xb_api.own_str(COUNTER_NEXT_ID), (id + 1u64).cast_signed())
+    id
+}
+
+priv fn delete_snapshot_kv(mut ctx: xb_api.HotPluginContext, id_str: str) {
+    let _ = ctx.kv.remove("ir:snap:$id_str:meta")
+    let _ = ctx.kv.remove("ir:snap:$id_str:player")
+    let _ = ctx.kv.remove("ir:snap:$id_str:cat")
+    let _ = ctx.kv.remove("ir:snap:$id_str:reason")
+    let _ = ctx.kv.remove("ir:snap:$id_str:inv")
+}
+
+priv fn encode_meta(
+    id: u64,
+    tick: u64,
+    health: f32,
+    gamemode: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> str {
+    let hp_bits = std.f32.to_bits(health).to_u64()
+    let gm_u64 = gamemode.to_u64()
+    let x_bits = std.f64.to_bits(x)
+    let y_bits = std.f64.to_bits(y)
+    let z_bits = std.f64.to_bits(z)
+    xb_api.own_str("$id|$tick|$hp_bits|$gm_u64|$x_bits|$y_bits|$z_bits")
+}
+
+/// Loads a single snapshot record by backup ID from `ctx.kv`.
+pub fn load_snapshot(ctx: xb_api.HotPluginContext, id: u64) -> Option<BackupSnapshot> {
+    let id_str = "$id"
+    let .Some(meta) = ctx.kv.get_view("ir:snap:$id_str:meta") else {
+        return .None
+    }
+    let meta_owned = xb_api.own_str(meta)
+    let parts = meta_owned.split("|")
+    if parts.len() != 7u64 {
+        return .None
+    }
+    let .Some(parsed_id) = parse_u64_opt(parts[0]) else { return .None }
+    let .Some(tick) = parse_u64_opt(parts[1]) else { return .None }
+    let .Some(hp_bits_u64) = parse_u64_opt(parts[2]) else { return .None }
+    let .Some(gm_u64) = parse_u64_opt(parts[3]) else { return .None }
+    let .Some(x_bits) = parse_u64_opt(parts[4]) else { return .None }
+    let .Some(y_bits) = parse_u64_opt(parts[5]) else { return .None }
+    let .Some(z_bits) = parse_u64_opt(parts[6]) else { return .None }
+
+    let player = match ctx.kv.get_view("ir:snap:$id_str:player") {
+        .Some(v) => xb_api.own_str(v),
+        .None => xb_api.own_str(""),
+    }
+    let category = match ctx.kv.get_view("ir:snap:$id_str:cat") {
+        .Some(v) => xb_api.own_str(v),
+        .None => xb_api.own_str(""),
+    }
+    let reason = match ctx.kv.get_view("ir:snap:$id_str:reason") {
+        .Some(v) => xb_api.own_str(v),
+        .None => xb_api.own_str(""),
+    }
+    let inv = match ctx.kv.get_view("ir:snap:$id_str:inv") {
+        .Some(v) => xb_api.own_str(v),
+        .None => xb_api.own_str(""),
+    }
+
+    .Some(BackupSnapshot {
+        id: parsed_id,
+        tick,
+        player,
+        category,
+        reason,
+        inv,
+        health: std.f32.from_bits(hp_bits_u64.to_u32()),
+        gamemode: gm_u64.to_u8(),
+        x: std.f64.from_bits(x_bits),
+        y: std.f64.from_bits(y_bits),
+        z: std.f64.from_bits(z_bits),
+    })
+}
+
+/// Captures a snapshot into the player's category ring buffer and evicts the
+/// oldest entry (including its `ctx.kv` fields) whenever the cap is exceeded.
+pub fn capture_snapshot(
+    mut ctx: xb_api.HotPluginContext,
+    player_name: str,
+    player_id: u64,
+    category: str,
+    tick: u64,
+    reason: str,
+    inv: str,
+    health: f32,
+    gamemode: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> Option<u64> {
+    if player_name.is_empty() {
+        return .None
+    }
+    let .Some(norm_cat) = normalize_category(category) else {
+        return .None
+    }
+    let cap = category_cap(norm_cat)
+    if cap == 0u64 {
+        return .None
+    }
+
+    ensure_defaults(mut ctx)
+    remember_player(mut ctx, player_name, player_id)
+
+    let lower = to_lower_ascii(player_name)
+    let id = alloc_backup_id(mut ctx)
+    let id_str = "$id"
+    let effective_reason = if reason.is_empty() { norm_cat } else { reason }
+
+    ctx.kv.insert(snap_meta_key(id_str), encode_meta(id, tick, health, gamemode, x, y, z))
+    ctx.kv.insert(snap_player_key(id_str), xb_api.own_str(player_name))
+    ctx.kv.insert(snap_cat_key(id_str), xb_api.own_str(norm_cat))
+    ctx.kv.insert(snap_reason_key(id_str), xb_api.own_str(effective_reason))
+    ctx.kv.insert(snap_inv_key(id_str), xb_api.own_str(inv))
+
+    let rkey = ring_key(lower, norm_cat)
+    let existing_ids: Vec<str> = []
+    if ctx.lists.get_view(rkey) is .Some(stored) {
+        for i in 0..stored.len() {
+            existing_ids.push(xb_api.own_str(stored[i]))
+        }
+    }
+    existing_ids.push(xb_api.own_str(id_str))
+
+    let drop_count: u64 = if existing_ids.len() > cap {
+        existing_ids.len() - cap
+    } else {
+        0u64
+    }
+
+    let kept: Vec<str> = Vec.with_capacity(existing_ids.len() - drop_count)
+    for i in 0..existing_ids.len() {
+        if i < drop_count {
+            delete_snapshot_kv(mut ctx, existing_ids[i])
+        } else {
+            kept.push(xb_api.own_str(existing_ids[i]))
+        }
+    }
+    ctx.lists.insert(rkey, move kept)
+    .Some(id)
+}
+
+/// Captures an automatic snapshot from the current event's actor fields.
+pub fn capture_actor_snapshot(
+    mut ctx: xb_api.HotPluginContext,
+    category: str,
+    default_reason: str,
+) -> Option<u64> {
+    let reason = if ctx.text_arg.trim().is_empty() {
+        default_reason
+    } else {
+        ctx.text_arg.trim()
+    }
+    capture_snapshot(
+        mut ctx,
+        ctx.actor_name,
+        ctx.actor_id,
+        category,
+        ctx.tick,
+        reason,
+        ctx.actor_inventory_snap,
+        ctx.actor_health,
+        ctx.actor_gamemode,
+        ctx.pos_x,
+        ctx.pos_y,
+        ctx.pos_z,
+    )
+}
+
+/// Returns the ordered list of backup IDs (oldest first) for `(player, category)`.
+pub fn ring_ids(ctx: xb_api.HotPluginContext, player_name: str, category: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(norm_cat) = normalize_category(category) else {
+        return out
+    }
+    let lower = to_lower_ascii(player_name)
+    if ctx.lists.get_view("ir:ring:$lower:$norm_cat") is .Some(stored) {
+        for i in 0..stored.len() {
+            if parse_u64_opt(stored[i]) is .Some(id) {
+                out.push(id)
+            }
+        }
+    }
+    out
+}
+
+/// Returns snapshots for `player_name`, newest first.
+/// When `cat_opt` is `.None`, merges all four categories sorted by descending ID.
+pub fn list_snapshots(
+    ctx: xb_api.HotPluginContext,
+    player_name: str,
+    cat_opt: Option<str>,
+) -> Vec<BackupSnapshot> {
+    let ids: Vec<u64> = []
+    if cat_opt is .Some(cat) {
+        let ring = ring_ids(ctx, player_name, cat)
+        for i in 0..ring.len() {
+            ids.push(ring[i])
+        }
+    } else {
+        let cats = all_categories()
+        for ci in 0..cats.len() {
+            let ring = ring_ids(ctx, player_name, cats[ci])
+            for i in 0..ring.len() {
+                ids.push(ring[i])
+            }
+        }
+    }
+    ids.sort_by { a, b =>
+        if a > b {
+            Ordering.Less
+        } else if a < b {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    let out: Vec<BackupSnapshot> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        if load_snapshot(ctx, ids[i]) is .Some(snap) {
+            out.push(move snap)
+        }
+    }
+    out
+}
+
+/// Returns the most recent snapshot for `player_name` (optionally scoped to `cat_opt`).
+pub fn latest_snapshot(
+    ctx: xb_api.HotPluginContext,
+    player_name: str,
+    cat_opt: Option<str>,
+) -> Option<BackupSnapshot> {
+    let snaps = list_snapshots(ctx, player_name, cat_opt)
+    if snaps.is_empty() {
+        return .None
+    }
+    .Some(snaps[0].clone())
+}
+
+/// Finds a snapshot for restore by optional category and optional selector.
+///
+/// Selector formats:
+/// - omitted / `"latest"` -> newest matching snapshot
+/// - `"#<id>"` or `"id:<id>"` -> exact backup ID owned by `player_name`
+/// - `"@<n>"` -> 1-based newest-first index (`@1` = newest)
+/// - plain decimal `<n>` -> exact backup ID match for `player_name`
+pub fn find_snapshot(
+    ctx: xb_api.HotPluginContext,
+    player_name: str,
+    cat_opt: Option<str>,
+    selector_opt: Option<str>,
+) -> Option<BackupSnapshot> {
+    let snaps = list_snapshots(ctx, player_name, cat_opt)
+    if snaps.is_empty() {
+        return .None
+    }
+    let .Some(raw_sel) = selector_opt else {
+        return .Some(snaps[0].clone())
+    }
+    let sel = to_lower_ascii(raw_sel.trim())
+    if sel.is_empty() || sel == "latest" {
+        return .Some(snaps[0].clone())
+    }
+    if sel.starts_with("@") {
+        let idx_str = sel[1..sel.len()]
+        let .Some(idx_1based) = parse_u64_opt(idx_str) else {
+            return .None
+        }
+        if idx_1based == 0u64 || idx_1based > snaps.len() {
+            return .None
+        }
+        return .Some(snaps[idx_1based - 1u64].clone())
+    }
+    let id_str = if sel.starts_with("#") {
+        sel[1..sel.len()].clone()
+    } else if sel.starts_with("id:") {
+        sel[3..sel.len()].clone()
+    } else {
+        sel.clone()
+    }
+    let .Some(wanted_id) = parse_u64_opt(id_str) else {
+        return .None
+    }
+    for i in 0..snaps.len() {
+        if snaps[i].id == wanted_id {
+            return .Some(snaps[i].clone())
+        }
+    }
+    .None
+}
+
+/// Counts total retained snapshots across all players and categories.
+pub fn total_snapshot_count(ctx: xb_api.HotPluginContext) -> u64 {
+    let total: u64 = 0u64
+    let cats = all_categories()
+    if ctx.lists.get_view(LIST_KNOWN_PLAYERS) is .Some(players) {
+        for pi in 0..players.len() {
+            let p = players[pi]
+            for ci in 0..cats.len() {
+                if ctx.lists.get_view("ir:ring:$p:${cats[ci]}") is .Some(ring) {
+                    total += ring.len()
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Returns total known players tracked in `ir:players`.
+pub fn known_player_count(ctx: xb_api.HotPluginContext) -> u64 {
+    match ctx.lists.get_view(LIST_KNOWN_PLAYERS) {
+        .Some(players) => players.len(),
+        .None => 0u64,
+    }
+}
+
+/// Creates a manual `"force"` backup for `target_name`.
+/// Uses live `ctx.actor_*` fields when targeting the current actor, otherwise
+/// clones the player's latest retained snapshot (or a baseline empty snapshot).
+pub fn force_backup_player(mut ctx: xb_api.HotPluginContext, target_name: str) -> Option<u64> {
+    if target_name.is_empty() {
+        return .None
+    }
+    let lower_target = to_lower_ascii(target_name)
+    let lower_actor = to_lower_ascii(ctx.actor_name)
+    if !lower_actor.is_empty() && lower_target == lower_actor {
+        return capture_snapshot(
+            mut ctx,
+            ctx.actor_name,
+            ctx.actor_id,
+            CAT_FORCE,
+            ctx.tick,
+            "manual",
+            ctx.actor_inventory_snap,
+            ctx.actor_health,
+            ctx.actor_gamemode,
+            ctx.pos_x,
+            ctx.pos_y,
+            ctx.pos_z,
+        )
+    }
+    let display = display_name_for(ctx, target_name)
+    let pid = resolve_player_id(ctx, target_name)
+    if latest_snapshot(ctx, target_name, .None) is .Some(prev) {
+        return capture_snapshot(
+            mut ctx,
+            display,
+            pid,
+            CAT_FORCE,
+            ctx.tick,
+            "manual",
+            prev.inv,
+            prev.health,
+            prev.gamemode,
+            prev.x,
+            prev.y,
+            prev.z,
+        )
+    }
+    capture_snapshot(
+        mut ctx,
+        display,
+        pid,
+        CAT_FORCE,
+        ctx.tick,
+        "manual",
+        "",
+        20.0f32,
+        0u8,
+        0.0,
+        0.0,
+        0.0,
+    )
+}
+
+/// Emits restore actions for `snap` to `target_id` (optionally teleporting too).
+pub fn emit_restore_actions(
+    mut ctx: xb_api.HotPluginContext,
+    target_id: u64,
+    snap: BackupSnapshot,
+    with_tp: bool,
+) {
+    ctx.emit_restore_inventory(target_id, snap.inv)
+    ctx.emit_set_health(target_id, snap.health, DEFAULT_FOOD_LEVEL)
+    if with_tp {
+        ctx.emit_teleport(target_id, snap.x, snap.y, snap.z, 0.0f32, 0.0f32)
+    }
+}
+
+/// Formats a single snapshot row for `/ir list`.
+pub fn format_snapshot_line(index_1based: u64, snap: BackupSnapshot) -> str {
+    let hp_int = snap.health.to_i64()
+    xb_api.own_str("@$index_1based #${snap.id} [${snap.category}] tick=${snap.tick} hp=$hp_int gm=${snap.gamemode} reason=${snap.reason}")
+}

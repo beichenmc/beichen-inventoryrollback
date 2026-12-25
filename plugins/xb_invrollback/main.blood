@@ -1,0 +1,340 @@
+/// Tier-B hot-reloadable automatic inventory backup & rollback plugin (`caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// All strings persisted into `HotPluginContext` or emitted as `PluginAction`s
+/// are heap-copied via `xb_api.own_str(...)` so unloading an old `.so` via
+/// `dlclose` never leaves dangling pointers into `.rodata`.
+namespace xb_invrollback
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    // Sentinel handle 0 probes the ABI version (Blood --emit dylib roots one @export entry).
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+priv fn set_reply(mut ctx: xb_api.HotPluginContext, message: str) {
+    ctx.reply_text = xb_api.own_str(message)
+}
+
+priv fn split_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
+            i += 1u64
+        }
+        let start = i
+        while i < n && s.byte(i) != 32u8 && s.byte(i) != 9u8 {
+            i += 1u64
+        }
+        if i > start {
+            out.push(xb_api.own_str(s[start..i]))
+        }
+    }
+    out
+}
+
+priv fn is_ir_command(cmd_lower: str) -> bool {
+    cmd_lower == "inventoryrollbackplus"
+        || cmd_lower == "inventoryrollback"
+        || cmd_lower == "ir"
+        || cmd_lower == "irp"
+}
+
+priv fn push_unique_name(mut out: Vec<str>, mut seen: Vec<str>, name: str) {
+    if name.is_empty() {
+        return
+    }
+    let lower = to_lower_ascii(name)
+    for i in 0..seen.len() {
+        if seen[i] == lower {
+            return
+        }
+    }
+    seen.push(xb_api.own_str(lower))
+    out.push(xb_api.own_str(name))
+}
+
+priv fn collect_force_all_targets(ctx: xb_api.HotPluginContext) -> Vec<str> {
+    let targets: Vec<str> = []
+    let seen: Vec<str> = []
+    if !ctx.online_players.is_empty() {
+        for i in 0..ctx.online_players.len() {
+            push_unique_name(mut targets, mut seen, ctx.online_players[i])
+        }
+        return targets
+    }
+    if !ctx.actor_name.is_empty() {
+        push_unique_name(mut targets, mut seen, ctx.actor_name)
+    }
+    if ctx.lists.get_view(LIST_KNOWN_PLAYERS) is .Some(known) {
+        for i in 0..known.len() {
+            let disp = display_name_for(ctx, known[i])
+            push_unique_name(mut targets, mut seen, disp)
+        }
+    }
+    targets
+}
+
+priv fn handle_restore_command(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    if toks.len() < 3u64 {
+        set_reply(mut ctx, "§cUsage: /ir restore <player> [death|join|quit|force] [index|id] [tp]")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    let target_name = toks[2]
+    let cat_opt: Option<str> = .None
+    let sel_opt: Option<str> = .None
+    let with_tp = false
+
+    for i in 3u64..toks.len() {
+        let tok_lower = to_lower_ascii(toks[i])
+        if tok_lower == "tp" || tok_lower == "--tp" {
+            with_tp = true
+        } else if cat_opt is .None && normalize_category(tok_lower) is .Some(cat) {
+            cat_opt = .Some(move cat)
+        } else if sel_opt is .None {
+            sel_opt = .Some(xb_api.own_str(toks[i]))
+        } else {
+            set_reply(mut ctx, "§cUsage: /ir restore <player> [death|join|quit|force] [index|id] [tp]")
+            return xb_api.HOT_RET_CANCEL
+        }
+    }
+
+    let .Some(snap) = find_snapshot(ctx, target_name, cat_opt, sel_opt) else {
+        set_reply(mut ctx, "§c[IR] No matching backup found for $target_name.")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    let target_id = resolve_player_id(ctx, target_name)
+    if target_id == 0u64 {
+        set_reply(mut ctx, "§c[IR] Player $target_name is not available (no known session ID).")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    let tp_note = if with_tp { " + tp" } else { "" }
+    let display = display_name_for(ctx, target_name)
+    let id = snap.id
+    let cat = snap.category.clone()
+    emit_restore_actions(mut ctx, target_id, snap, with_tp)
+    set_reply(mut ctx, "§a[IR] Restored backup #$id ($cat$tp_note) for $display.")
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_list_command(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    if toks.len() < 3u64 {
+        set_reply(mut ctx, "§cUsage: /ir list <player> [death|join|quit|force]")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let target_name = toks[2]
+    let cat_opt: Option<str> = if toks.len() >= 4u64 {
+        let .Some(cat) = normalize_category(toks[3]) else {
+            set_reply(mut ctx, "§c[IR] Unknown category '${toks[3]}' (expected death, join, quit, or force).")
+            return xb_api.HOT_RET_CANCEL
+        }
+        .Some(move cat)
+    } else {
+        .None
+    }
+
+    let snaps = list_snapshots(ctx, target_name, cat_opt)
+    if snaps.is_empty() {
+        set_reply(mut ctx, "§e[IR] No backups found for $target_name.")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    let limit = if snaps.len() > MAX_LIST_DISPLAY { MAX_LIST_DISPLAY } else { snaps.len() }
+    let display = display_name_for(ctx, target_name)
+    let lines: Vec<str> = Vec.with_capacity(limit + 1u64)
+    lines.push(xb_api.own_str("§7[IR] Backups for §e$display §7(${snaps.len()} total, showing $limit):"))
+    for i in 0..limit {
+        lines.push(format_snapshot_line(i + 1u64, snaps[i]))
+    }
+    set_reply(mut ctx, std.text.join(lines, "\n"))
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_forcebackup_command(mut ctx: xb_api.HotPluginContext, toks: [str]) -> i32 {
+    if toks.len() >= 3u64 && to_lower_ascii(toks[2]) == "all" {
+        let targets = collect_force_all_targets(ctx)
+        if targets.is_empty() {
+            set_reply(mut ctx, "§e[IR] No players available for forcebackup.")
+            return xb_api.HOT_RET_CANCEL
+        }
+        let saved: u64 = 0u64
+        for i in 0..targets.len() {
+            if force_backup_player(mut ctx, targets[i]) is .Some(_) {
+                saved += 1u64
+            }
+        }
+        set_reply(mut ctx, "§a[IR] Created $saved manual force backup(s).")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    let target_name = if toks.len() >= 3u64 {
+        xb_api.own_str(toks[2])
+    } else if !ctx.actor_name.is_empty() {
+        xb_api.own_str(ctx.actor_name)
+    } else {
+        set_reply(mut ctx, "§cUsage: /ir forcebackup [player|all]")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    let .Some(id) = force_backup_player(mut ctx, target_name) else {
+        set_reply(mut ctx, "§c[IR] Failed to create backup for $target_name.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let display = display_name_for(ctx, target_name)
+    set_reply(mut ctx, "§a[IR] Created force backup #$id for $display.")
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_help_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let lines: Vec<str> = [
+        xb_api.own_str("§7[IR] Commands (op >= 2):"),
+        xb_api.own_str("§e/ir restore <player> [death|join|quit|force] [index|id] [tp]"),
+        xb_api.own_str("§e/ir list <player> [death|join|quit|force]"),
+        xb_api.own_str("§e/ir forcebackup [player|all]"),
+        xb_api.own_str("§e/ir enable | disable | reload | help"),
+    ]
+    set_reply(mut ctx, std.text.join(lines, "\n"))
+    xb_api.HOT_RET_CANCEL
+}
+
+pub fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ensure_defaults(mut ctx)
+    let trimmed = ctx.text_arg.trim()
+    let raw = if trimmed.starts_with("/") {
+        trimmed[1..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    let toks = split_tokens(raw)
+    if toks.is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let cmd = to_lower_ascii(toks[0])
+    if !is_ir_command(cmd) {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    ctx.handled_command = true
+    ctx.cancel_event = true
+
+    if ctx.actor_op_level < MIN_OP_LEVEL {
+        set_reply(mut ctx, "§cYou do not have permission to use inventory rollback.")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if !ctx.actor_name.is_empty() {
+        remember_player(mut ctx, ctx.actor_name, ctx.actor_id)
+    }
+
+    if toks.len() == 1u64 {
+        return handle_help_command(mut ctx)
+    }
+
+    let sub = to_lower_ascii(toks[1])
+    if sub == "restore" {
+        return handle_restore_command(mut ctx, toks.view_of())
+    }
+    if sub == "list" {
+        return handle_list_command(mut ctx, toks.view_of())
+    }
+    if sub == "forcebackup" {
+        return handle_forcebackup_command(mut ctx, toks.view_of())
+    }
+    if sub == "enable" {
+        set_enabled(mut ctx, true)
+        set_reply(mut ctx, "§a[IR] Automatic inventory backups enabled.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    if sub == "disable" {
+        set_enabled(mut ctx, false)
+        set_reply(mut ctx, "§e[IR] Automatic inventory backups disabled.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    if sub == "reload" {
+        ensure_defaults(mut ctx)
+        let state = if is_enabled(ctx) { "enabled" } else { "disabled" }
+        set_reply(mut ctx, "§a[IR] Reloaded ($PLUGIN_VERSION_LABEL, state=$state, players=${known_player_count(ctx)}, backups=${total_snapshot_count(ctx)}).")
+        return xb_api.HOT_RET_CANCEL
+    }
+    if sub == "help" {
+        return handle_help_command(mut ctx)
+    }
+    set_reply(mut ctx, "§c[IR] Unknown subcommand '$sub'. Use /ir help.")
+    xb_api.HOT_RET_CANCEL
+}
+
+/// Pure, deterministic event handler shared by `on_event` and tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1u64
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        ensure_defaults(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_UNLOAD {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DEATH {
+        ensure_defaults(mut ctx)
+        if is_enabled(ctx) {
+            let _ = capture_actor_snapshot(mut ctx, CAT_DEATH, CAT_DEATH)
+        } else {
+            remember_player(mut ctx, ctx.actor_name, ctx.actor_id)
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_JOIN {
+        ensure_defaults(mut ctx)
+        if is_enabled(ctx) {
+            let _ = capture_actor_snapshot(mut ctx, CAT_JOIN, CAT_JOIN)
+        } else {
+            remember_player(mut ctx, ctx.actor_name, ctx.actor_id)
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_QUIT {
+        ensure_defaults(mut ctx)
+        if is_enabled(ctx) {
+            let _ = capture_actor_snapshot(mut ctx, CAT_QUIT, CAT_QUIT)
+        } else {
+            remember_player(mut ctx, ctx.actor_name, ctx.actor_id)
+        }
+        if !ctx.actor_name.is_empty() {
+            let lower = to_lower_ascii(ctx.actor_name)
+            let _ = ctx.counters.remove("ir:pid:$lower")
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        return handle_command(mut ctx)
+    }
+
+    xb_api.HOT_RET_ALLOW
+}
